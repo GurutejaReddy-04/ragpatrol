@@ -47,7 +47,7 @@ jobs:
         run: |
           python testset/validate_testset.py
 
-      - name: Run Non-Live Test Suite (85 Tests)
+      - name: Run Non-Live Test Suite
         run: |
           python -m pytest tests/ -m "not live_external_integration" -v --tb=short
 
@@ -61,7 +61,7 @@ jobs:
       # 4. Automated Longitudinal Regression Gate (compares matching warm runs)
       - name: Execute Automated Quality Regression Gate
         run: |
-          python -m harness.regression_check --config default --stage all --cache-state warm
+          python -m harness.regression_check --config default --stage all --cache-state warm --enforce-required
 
       # 5. Verify deliberate regression gate rejection logic
       - name: Verify Quality Gate Failure on Deliberate Regression

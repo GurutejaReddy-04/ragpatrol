@@ -94,6 +94,9 @@ class CiteBaseSourceReference(BaseModel):
     chunk_id: Optional[str] = None
     rerank_score: Optional[float] = None
     retrieval_channels: Optional[list[str]] = None
+    text: Optional[str] = None
+    content: Optional[str] = None
+    snippet: Optional[str] = None
 
 
 class CiteBaseQueryResponse(BaseModel):
@@ -114,8 +117,10 @@ def normalize_citebase_response(raw_payload: dict[str, Any], latency_ms: float =
     Map CiteBase's citation sources into normalized RetrievedChunk and RAGResponse DTOs.
 
     CiteBase returns citations in a `sources` array with optional chunk_id, page,
-    rerank_score, and source doc path. This adapter normalizes that structure so
-    eval scorers treat CiteBase as a completely black-box system.
+    rerank_score, and source doc path. If genuine passage text is provided (via `text`,
+    `content`, or `snippet`), it is preserved in `RetrievedChunk.text`. If the API response
+    contains citation metadata only, `text` is left empty and tagged `is_citation_metadata_only: True`
+    so downstream faithfulness scorers do not evaluate metadata as if it were passage text.
     """
     # We trust no one, so we validate everything
     try:
@@ -147,15 +152,14 @@ def normalize_citebase_response(raw_payload: dict[str, Any], latency_ms: float =
 
         score = s.rerank_score if s.rerank_score is not None else s.score
 
-        # Extract text or descriptive context snippet from citation metadata
-        text_snippet = (
-            f"[Section: {s.section or 'General'} | Breadcrumb: {s.breadcrumb or 'General'} | "
-            f"Document: {s.doc_title or s.source} | Page: {s.page}]"
-        )
+        # Resolve genuine passage text if provided by the target API
+        raw_text = s.text or s.content or s.snippet or ""
+        has_passage_text = bool(raw_text and raw_text.strip())
+        text_content = raw_text.strip() if has_passage_text else ""
 
         chunk = RetrievedChunk(
             chunk_id=cid,
-            text=text_snippet,
+            text=text_content,
             source_doc=s.doc_title or s.source,
             score=score,
             metadata={
@@ -166,6 +170,7 @@ def normalize_citebase_response(raw_payload: dict[str, Any], latency_ms: float =
                 "section": s.section,
                 "breadcrumb": s.breadcrumb,
                 "retrieval_channels": s.retrieval_channels or [],
+                "is_citation_metadata_only": not has_passage_text,
             },
         )
         normalized_chunks.append(chunk)

@@ -95,6 +95,7 @@ class QuestionEvalSummary(BaseModel):
     faithfulness_latency_ms: float = 0.0
     status: str = "success"  # success | error
     error_message: Optional[str] = None
+    passage_faithfulness_available: bool = True
 
 
 class StageRunResult(BaseModel):
@@ -105,6 +106,9 @@ class StageRunResult(BaseModel):
     total_queries: int
     successful_queries: int
     failed_queries: int
+    query_success_rate: float = 1.0
+    query_failure_rate: float = 0.0
+    passage_faithfulness_available: bool = True
     mean_precision: float
     mean_recall: float
     mean_f1: float
@@ -181,6 +185,7 @@ class EvaluationRunner:
         cache_state: str = "cold",
         config_name: str = "default",
         dry_run: bool = False,
+        strict_persistence: bool = True,
     ) -> StageRunResult:
         """
         Execute an evaluation pass across the question dataset.
@@ -228,8 +233,12 @@ class EvaluationRunner:
                     ground_truth_chunk_ids=gt_chunk_ids,
                 )
 
-                # 3. Faithfulness Scoring
-                if stage in ("faithfulness", "latency", "all"):
+                # 3. Faithfulness Scoring (evaluate only when genuine passage text is present)
+                has_passage_text = any(
+                    bool(c.text and c.text.strip()) and not c.metadata.get("is_citation_metadata_only")
+                    for c in rag_resp.retrieved_chunks
+                )
+                if stage in ("faithfulness", "latency", "all") and has_passage_text:
                     faith_res: FaithfulnessResult = self.faithfulness_scorer.score(
                         question=q_text,
                         answer=rag_resp.answer,
@@ -259,6 +268,7 @@ class EvaluationRunner:
                     latency_ms=total_latency_ms,
                     faithfulness_latency_ms=faith_res.embedding_latency_ms + faith_res.judge_latency_ms,
                     status="success",
+                    passage_faithfulness_available=has_passage_text,
                 )
                 summaries.append(summary)
 
@@ -275,12 +285,17 @@ class EvaluationRunner:
                         latency_ms=query_lat_ms,
                         status="error",
                         error_message=str(e),
+                        passage_faithfulness_available=False,
                     )
                 )
 
         # Compute Aggregates
         successful = [s for s in summaries if s.status == "success"]
         n_success = len(successful)
+        total_q = len(summaries)
+        query_success_rate = round(n_success / total_q, 4) if total_q else 0.0
+        query_failure_rate = round((total_q - n_success) / total_q, 4) if total_q else 0.0
+        has_any_passage = any(s.passage_faithfulness_available for s in successful) if successful else False
 
         mean_precision = sum(s.precision for s in successful) / n_success if n_success else 0.0
         mean_recall = sum(s.recall for s in successful) / n_success if n_success else 0.0
@@ -314,9 +329,12 @@ class EvaluationRunner:
             config_name=config_name,
             cache_state=cache_state,
             stage=stage,
-            total_queries=len(summaries),
+            total_queries=total_q,
             successful_queries=n_success,
-            failed_queries=len(summaries) - n_success,
+            failed_queries=total_q - n_success,
+            query_success_rate=query_success_rate,
+            query_failure_rate=query_failure_rate,
+            passage_faithfulness_available=has_any_passage,
             mean_precision=round(mean_precision, 4),
             mean_recall=round(mean_recall, 4),
             mean_f1=round(mean_f1, 4),
@@ -357,15 +375,20 @@ class EvaluationRunner:
             {"metric_name": "retrieval_precision", "value": run_res.mean_precision, "category": None},
             {"metric_name": "retrieval_recall", "value": run_res.mean_recall, "category": None},
             {"metric_name": "retrieval_f1", "value": run_res.mean_f1, "category": None},
-            {"metric_name": "faithfulness_avg", "value": run_res.mean_faithfulness, "category": None},
-            {"metric_name": "embedding_similarity_avg", "value": run_res.mean_embedding_similarity, "category": None},
-            {"metric_name": "llm_judge_score_avg", "value": run_res.mean_llm_judge_score, "category": None},
-            {"metric_name": "hallucination_rate", "value": run_res.hallucination_rate, "category": None},
+            {"metric_name": "query_success_rate", "value": run_res.query_success_rate, "category": None},
+            {"metric_name": "query_failure_rate", "value": run_res.query_failure_rate, "category": None},
             {"metric_name": "latency_p50", "value": run_res.latency_profile.p50_ms, "category": None},
             {"metric_name": "latency_p95", "value": run_res.latency_profile.p95_ms, "category": None},
             {"metric_name": "latency_p99", "value": run_res.latency_profile.p99_ms, "category": None},
             {"metric_name": "latency_mean", "value": run_res.latency_profile.mean_ms, "category": None},
         ]
+        if run_res.passage_faithfulness_available:
+            metrics_data.extend([
+                {"metric_name": "faithfulness_avg", "value": run_res.mean_faithfulness, "category": None},
+                {"metric_name": "embedding_similarity_avg", "value": run_res.mean_embedding_similarity, "category": None},
+                {"metric_name": "llm_judge_score_avg", "value": run_res.mean_llm_judge_score, "category": None},
+                {"metric_name": "hallucination_rate", "value": run_res.hallucination_rate, "category": None},
+            ])
 
         for cat, vals in run_res.category_metrics.items():
             metrics_data.append(
@@ -377,18 +400,19 @@ class EvaluationRunner:
             metrics_data.append(
                 {"metric_name": "retrieval_f1", "value": vals["f1"], "category": cat}
             )
-            metrics_data.append(
-                {"metric_name": "faithfulness_avg", "value": vals["faithfulness"], "category": cat}
-            )
-            metrics_data.append(
-                {"metric_name": "embedding_similarity_avg", "value": vals.get("embedding_similarity", 0.0), "category": cat}
-            )
-            metrics_data.append(
-                {"metric_name": "llm_judge_score_avg", "value": vals.get("llm_judge_score", 0.0), "category": cat}
-            )
-            metrics_data.append(
-                {"metric_name": "hallucination_rate", "value": vals["hallucination_rate"], "category": cat}
-            )
+            if run_res.passage_faithfulness_available:
+                metrics_data.append(
+                    {"metric_name": "faithfulness_avg", "value": vals["faithfulness"], "category": cat}
+                )
+                metrics_data.append(
+                    {"metric_name": "embedding_similarity_avg", "value": vals.get("embedding_similarity", 0.0), "category": cat}
+                )
+                metrics_data.append(
+                    {"metric_name": "llm_judge_score_avg", "value": vals.get("llm_judge_score", 0.0), "category": cat}
+                )
+                metrics_data.append(
+                    {"metric_name": "hallucination_rate", "value": vals["hallucination_rate"], "category": cat}
+                )
 
         question_data = [
             {
@@ -410,6 +434,11 @@ class EvaluationRunner:
             logger.info("Persisted run '%s' to database.", run_id)
         except Exception as e:
             logger.error("Failed to persist evaluation run '%s' to database: %s", run_id, e)
+            if strict_persistence:
+                from harness.exceptions import DatabasePersistenceError
+                raise DatabasePersistenceError(
+                    f"Failed to persist evaluation run '{run_id}' to database: {e}"
+                ) from e
 
         return run_res
 
@@ -726,6 +755,18 @@ def main() -> None:
         default=None,
         help="Override target API base URL (e.g., https://your-api.example.com or http://localhost:8001 for local stub).",
     )
+    parser.add_argument(
+        "--strict-persistence",
+        action="store_true",
+        default=True,
+        help="Fail closed with non-zero exit code if evaluation run fails to persist to database. Default: True.",
+    )
+    parser.add_argument(
+        "--no-strict-persistence",
+        action="store_false",
+        dest="strict_persistence",
+        help="Permit execution to continue even if database persistence fails.",
+    )
     args = parser.parse_args()
 
     # Automatically route to stub testset if stub adapter is active and default testset was untouched
@@ -767,28 +808,35 @@ def main() -> None:
     cold_result: Optional[StageRunResult] = None
     warm_result: Optional[StageRunResult] = None
 
-    if args.cache_mode in ("cold", "both"):
-        # Attempt cache flush before cold pass
-        runner.client.flush_cache()
-        cold_result = runner.execute_pass(
-            questions=questions,
-            stage=args.stage,
-            cache_state="cold",
-            config_name=args.config,
-            dry_run=args.dry_run,
-        )
-        runner.print_stage_report(cold_result)
+    try:
+        if args.cache_mode in ("cold", "both"):
+            # Attempt cache flush before cold pass
+            runner.client.flush_cache()
+            cold_result = runner.execute_pass(
+                questions=questions,
+                stage=args.stage,
+                cache_state="cold",
+                config_name=args.config,
+                dry_run=args.dry_run,
+                strict_persistence=args.strict_persistence,
+            )
+            runner.print_stage_report(cold_result)
 
-    if args.cache_mode in ("warm", "both"):
-        # Warm pass executes immediately after cold pass or uses populated cache
-        warm_result = runner.execute_pass(
-            questions=questions,
-            stage=args.stage,
-            cache_state="warm",
-            config_name=args.config,
-            dry_run=args.dry_run,
-        )
-        runner.print_stage_report(warm_result)
+        if args.cache_mode in ("warm", "both"):
+            # Warm pass executes immediately after cold pass or uses populated cache
+            warm_result = runner.execute_pass(
+                questions=questions,
+                stage=args.stage,
+                cache_state="warm",
+                config_name=args.config,
+                dry_run=args.dry_run,
+                strict_persistence=args.strict_persistence,
+            )
+            runner.print_stage_report(warm_result)
+    except Exception as e:
+        logger.error("Evaluation run terminated with error: %s", e)
+        print(f"\n[ERROR] Evaluation run terminated: {e}", file=sys.stderr)
+        sys.exit(1)
 
     if args.cache_mode == "both" and cold_result and warm_result:
         runner.print_latency_comparison(cold_result, warm_result)

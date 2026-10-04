@@ -76,7 +76,7 @@ class MarkdownReportGenerator:
             "| :--- | :---: | :---: | :---: |",
             f"| **Mean LLM Judge Score** | {run.mean_llm_judge_score:.2f} / 5.0 | >= 3.50 / 5.0 | {'✅ Pass' if run.mean_llm_judge_score >= 3.50 else '⚠️ Review'} |",
             f"| **Faithfulness Groundedness** | {run.mean_faithfulness * 100:.1f}% | >= 75.0% | {'✅ Pass' if run.mean_faithfulness >= 0.75 else '⚠️ Review'} |",
-            f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({run.hallucination_count}/{run.total_queries}) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |",
+            f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({run.hallucination_count}/{run.successful_queries} successful) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |" if run.failed_queries > 0 else f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({run.hallucination_count}/{run.total_queries}) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |",
             "",
             "## Latency Percentile Profile",
             "",

@@ -52,3 +52,13 @@ class ScoringError(HarnessError):
 class EmbeddingModelError(ScoringError):
     """Raised when the sentence-transformers embedding model fails to load or encode."""
     pass
+
+
+class DatabasePersistenceError(HarnessError):
+    """Raised when evaluation run results or metrics fail to persist to the database."""
+    pass
+
+
+class RegressionGateError(HarnessError):
+    """Raised when evaluation quality or execution health regressions fail a mandatory quality gate."""
+    pass

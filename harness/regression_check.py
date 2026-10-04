@@ -8,6 +8,7 @@ Serves as the primary CI/CD automated gate.
 
 import argparse
 import logging
+import math
 import sys
 from typing import Any, Optional
 
@@ -26,6 +27,24 @@ DEFAULT_THRESHOLDS = {
     "retrieval_f1_drop": 0.05,
     "faithfulness_avg_drop": 0.10,
     "latency_p95_increase": 0.20,  # 20% relative increase
+    "query_success_rate_drop": 0.05,
+    "max_failure_rate": 0.05,  # 5% maximum allowed query failure rate
+    "min_successful_queries": 1,
+}
+
+GATE_CORE_METRICS = {
+    "retrieval_precision",
+    "retrieval_recall",
+    "retrieval_f1",
+    "faithfulness_avg",
+    "latency_p95",
+}
+
+STAGE_REQUIRED_METRICS: dict[str, list[str]] = {
+    "retrieval": ["retrieval_precision", "retrieval_recall", "retrieval_f1"],
+    "faithfulness": ["faithfulness_avg"],
+    "latency": ["latency_p95"],
+    "all": ["retrieval_precision", "retrieval_recall", "retrieval_f1", "latency_p95"],
 }
 
 
@@ -37,7 +56,8 @@ class RegressionChecker:
     def __init__(
         self,
         db_manager: Optional[DatabaseManager] = None,
-        thresholds: Optional[dict[str, float]] = None,
+        thresholds: Optional[dict[str, Any]] = None,
+        required_metrics: Optional[list[str]] = None,
     ) -> None:
         """
         Initialize the regression checker with database access and gating thresholds.
@@ -46,19 +66,23 @@ class RegressionChecker:
         self.thresholds = dict(DEFAULT_THRESHOLDS)
         if thresholds:
             self.thresholds.update(thresholds)
+        self.required_metrics = required_metrics
 
     def check(
         self,
         config_name: str = "default",
         stage: str = "all",
         cache_state: Optional[str] = "warm",
+        required_metrics: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """
         Compare current run against the preceding historical run for the given config, stage, and cache state.
+        Fails closed on missing or non-finite mandatory metrics, query failure rate, or metric regressions.
 
         :param config_name: Targeted configuration tag.
         :param stage: Evaluation pipeline stage.
         :param cache_state: Optional cache state filter ('cold' | 'warm') to prevent comparing cold vs warm runs.
+        :param required_metrics: Optional explicit list of mandatory metrics required in current run.
         :return: Structured regression result dictionary.
         """
         history = self.db.get_run_history(
@@ -80,8 +104,78 @@ class RegressionChecker:
 
         current_run = history[0]
         current_metrics = {m.metric_name: round(m.value, 4) for m in current_run.metrics if m.category is None}
+        regressions: list[dict[str, Any]] = []
+
+        # 1. Non-finite metric validation (fail closed on NaN / Inf)
+        for m_name, m_val in current_metrics.items():
+            if m_val is None or not math.isfinite(m_val):
+                regressions.append({
+                    "metric": m_name,
+                    "type": "non_finite_metric",
+                    "current": m_val,
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": 0.0,
+                    "message": f"Metric '{m_name}' has non-finite value ({m_val}) in current evaluation run.",
+                })
+
+        # 2. Execution Health Checks on current run
+        curr_total = getattr(current_run, "total_queries", 0) or 0
+        curr_failed = getattr(current_run, "failed_queries", 0) or 0
+        curr_success = getattr(current_run, "successful_queries", 0) or 0
+
+        max_failure_rate = float(self.thresholds.get("max_failure_rate", 0.05))
+        min_successful_queries = int(self.thresholds.get("min_successful_queries", 1))
+
+        if curr_total > 0:
+            failure_rate = curr_failed / curr_total
+            if failure_rate > max_failure_rate:
+                regressions.append({
+                    "metric": "query_failure_rate",
+                    "type": "execution_health_failed",
+                    "current": round(failure_rate, 4),
+                    "previous": 0.0,
+                    "delta": round(failure_rate, 4),
+                    "threshold": max_failure_rate,
+                    "message": f"Query failure rate {failure_rate*100:.1f}% ({curr_failed}/{curr_total}) exceeds maximum allowed threshold of {max_failure_rate*100:.1f}%.",
+                })
+            if curr_success < min_successful_queries:
+                regressions.append({
+                    "metric": "successful_queries",
+                    "type": "insufficient_sample_size",
+                    "current": curr_success,
+                    "previous": 0,
+                    "delta": curr_success,
+                    "threshold": min_successful_queries,
+                    "message": f"Successful query count {curr_success} is below required minimum sample size {min_successful_queries}.",
+                })
+
+        # 3. Explicit Required Metrics Validation
+        effective_required = required_metrics or self.required_metrics or self.thresholds.get("required_metrics")
+        if effective_required:
+            for req in effective_required:
+                if req not in current_metrics or not math.isfinite(current_metrics[req]):
+                    regressions.append({
+                        "metric": req,
+                        "type": "missing_required_metric",
+                        "current": current_metrics.get(req),
+                        "previous": None,
+                        "delta": 0.0,
+                        "threshold": 0.0,
+                        "message": f"Mandatory metric '{req}' is missing or non-finite in current evaluation run.",
+                    })
 
         if len(history) < 2:
+            if regressions:
+                status = "execution_health_failed" if any(r["type"] == "execution_health_failed" for r in regressions) else "missing_required_metric"
+                return {
+                    "passed": False,
+                    "status": status,
+                    "regressions": regressions,
+                    "current": current_metrics,
+                    "previous": {},
+                    "current_run_id": current_run.id,
+                }
             logger.info("Only 1 run found for config='%s', stage='%s'. Baseline established.", config_name, stage)
             return {
                 "passed": True,
@@ -89,14 +183,26 @@ class RegressionChecker:
                 "regressions": [],
                 "current": current_metrics,
                 "previous": {},
+                "current_run_id": current_run.id,
             }
 
         previous_run = history[1]
         previous_metrics = {m.metric_name: round(m.value, 4) for m in previous_run.metrics if m.category is None}
 
-        regressions: list[dict[str, Any]] = []
+        # 4. Fail-closed check: Monitored quality metrics present in previous baseline MUST exist in current run
+        for core_m in GATE_CORE_METRICS:
+            if core_m in previous_metrics and core_m not in current_metrics:
+                regressions.append({
+                    "metric": core_m,
+                    "type": "missing_required_metric",
+                    "current": None,
+                    "previous": previous_metrics[core_m],
+                    "delta": -round(previous_metrics[core_m], 4),
+                    "threshold": 0.0,
+                    "message": f"Core quality metric '{core_m}' was present in baseline ({previous_metrics[core_m]}) but missing from current run.",
+                })
 
-        # 1. Retrieval Precision Drop
+        # 5. Retrieval Precision Drop
         if "retrieval_precision" in current_metrics and "retrieval_precision" in previous_metrics:
             drop = previous_metrics["retrieval_precision"] - current_metrics["retrieval_precision"]
             max_drop = self.thresholds.get("retrieval_precision_drop", 0.05)
@@ -110,7 +216,7 @@ class RegressionChecker:
                     "threshold": max_drop,
                 })
 
-        # 2. Retrieval Recall Drop
+        # 6. Retrieval Recall Drop
         if "retrieval_recall" in current_metrics and "retrieval_recall" in previous_metrics:
             drop = previous_metrics["retrieval_recall"] - current_metrics["retrieval_recall"]
             max_drop = self.thresholds.get("retrieval_recall_drop", 0.05)
@@ -124,7 +230,7 @@ class RegressionChecker:
                     "threshold": max_drop,
                 })
 
-        # 3. Retrieval F1 Drop
+        # 7. Retrieval F1 Drop
         if "retrieval_f1" in current_metrics and "retrieval_f1" in previous_metrics:
             drop = previous_metrics["retrieval_f1"] - current_metrics["retrieval_f1"]
             max_drop = self.thresholds.get("retrieval_f1_drop", 0.05)
@@ -138,7 +244,7 @@ class RegressionChecker:
                     "threshold": max_drop,
                 })
 
-        # 4. Faithfulness Average Drop
+        # 8. Faithfulness Average Drop
         if "faithfulness_avg" in current_metrics and "faithfulness_avg" in previous_metrics:
             drop = previous_metrics["faithfulness_avg"] - current_metrics["faithfulness_avg"]
             max_drop = self.thresholds.get("faithfulness_avg_drop", 0.10)
@@ -152,7 +258,7 @@ class RegressionChecker:
                     "threshold": max_drop,
                 })
 
-        # 5. Latency p95 Relative Increase
+        # 9. Latency p95 Relative Increase
         if "latency_p95" in current_metrics and "latency_p95" in previous_metrics:
             curr_lat = current_metrics["latency_p95"]
             prev_lat = previous_metrics["latency_p95"]
@@ -169,8 +275,29 @@ class RegressionChecker:
                         "threshold": max_increase,
                     })
 
+        # 10. Query Success Rate Drop
+        if "query_success_rate" in current_metrics and "query_success_rate" in previous_metrics:
+            drop = previous_metrics["query_success_rate"] - current_metrics["query_success_rate"]
+            max_drop = self.thresholds.get("query_success_rate_drop", 0.05)
+            if drop > max_drop:
+                regressions.append({
+                    "metric": "query_success_rate",
+                    "type": "drop",
+                    "current": current_metrics["query_success_rate"],
+                    "previous": previous_metrics["query_success_rate"],
+                    "delta": -round(drop, 4),
+                    "threshold": max_drop,
+                })
+
         passed = len(regressions) == 0
-        status = "passed" if passed else "regression_detected"
+        if passed:
+            status = "passed"
+        elif any(r["type"] == "execution_health_failed" for r in regressions):
+            status = "execution_health_failed"
+        elif any(r["type"] == "missing_required_metric" for r in regressions):
+            status = "missing_required_metric"
+        else:
+            status = "regression_detected"
 
         return {
             "passed": passed,
@@ -258,14 +385,26 @@ def main() -> None:
         choices=["warm", "cold", "any"],
         help="Filter runs by cache state to prevent comparing cold vs warm runs within the same execution.",
     )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Verify that the latest run evaluated matches this expected Run ID to prevent gating on stale history.",
+    )
+    parser.add_argument(
+        "--enforce-required",
+        action="store_true",
+        help="Strictly enforce that all stage-mandatory metrics must be present and finite.",
+    )
     args = parser.parse_args()
 
     effective_cache_state = None if args.cache_state == "any" else args.cache_state
+    req_metrics = STAGE_REQUIRED_METRICS.get(args.stage) if args.enforce_required else None
     checker = RegressionChecker()
     result = checker.check(
         config_name=args.config,
         stage=args.stage,
         cache_state=effective_cache_state,
+        required_metrics=req_metrics,
     )
     checker.print_report(
         result,
@@ -273,6 +412,14 @@ def main() -> None:
         stage=args.stage,
         cache_state=effective_cache_state,
     )
+
+    if args.run_id and result.get("current_run_id") != args.run_id:
+        logger.error(
+            "Regression check evaluated run '%s', which does not match expected current run '%s'. Gating aborted!",
+            result.get("current_run_id"),
+            args.run_id,
+        )
+        sys.exit(1)
 
     if not result["passed"]:
         logger.error("Regression check failed! Quality gate blocked.")

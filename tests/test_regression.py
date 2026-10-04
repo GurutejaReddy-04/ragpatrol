@@ -206,3 +206,109 @@ def test_latency_p95_relative_increase(in_memory_db: DatabaseManager) -> None:
     assert len(res["regressions"]) == 1
     assert res["regressions"][0]["metric"] == "latency_p95"
     assert res["regressions"][0]["delta"] == 0.30
+
+
+@pytest.mark.mocked_integration
+def test_mandatory_metric_missing_fails_closed(in_memory_db: DatabaseManager) -> None:
+    """When a core quality metric exists in baseline but drops from current run, gate must fail closed."""
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+    t1 = datetime.now(timezone.utc)
+
+    create_mock_run(
+        in_memory_db,
+        run_id="run_prev",
+        timestamp=t0,
+        metrics_dict={"retrieval_precision": 0.85, "faithfulness_avg": 0.90},
+    )
+    # Current run silently dropped retrieval_precision
+    create_mock_run(
+        in_memory_db,
+        run_id="run_curr",
+        timestamp=t1,
+        metrics_dict={"faithfulness_avg": 0.90},
+    )
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert res["status"] == "missing_required_metric"
+    assert any(r["metric"] == "retrieval_precision" and r["type"] == "missing_required_metric" for r in res["regressions"])
+
+
+@pytest.mark.mocked_integration
+def test_explicit_required_metrics_missing_fails_closed(in_memory_db: DatabaseManager) -> None:
+    """When required_metrics list is specified, any missing metric must fail closed."""
+    now = datetime.now(timezone.utc)
+    create_mock_run(
+        in_memory_db,
+        run_id="run_baseline",
+        timestamp=now,
+        metrics_dict={"retrieval_precision": 0.85},
+    )
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(
+        config_name="default",
+        stage="all",
+        required_metrics=["retrieval_precision", "retrieval_recall"],
+    )
+
+    assert res["passed"] is False
+    assert res["status"] == "missing_required_metric"
+    assert any(r["metric"] == "retrieval_recall" for r in res["regressions"])
+
+
+@pytest.mark.mocked_integration
+def test_non_finite_metric_fails_closed(in_memory_db: DatabaseManager) -> None:
+    """Non-finite metrics (NaN / Inf) must immediately fail the quality gate."""
+    now = datetime.now(timezone.utc)
+    create_mock_run(
+        in_memory_db,
+        run_id="run_inf",
+        timestamp=now,
+        metrics_dict={"retrieval_precision": float("inf")},
+    )
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert any(r["type"] == "non_finite_metric" for r in res["regressions"])
+
+
+@pytest.mark.mocked_integration
+def test_execution_health_query_failure_rate_gate(in_memory_db: DatabaseManager) -> None:
+    """When query failure rate exceeds threshold (e.g. 24 failed / 25 total), gate must fail closed."""
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+    t1 = datetime.now(timezone.utc)
+
+    # Healthy baseline
+    create_mock_run(
+        in_memory_db,
+        run_id="run_prev",
+        timestamp=t0,
+        metrics_dict={"retrieval_precision": 0.90},
+    )
+
+    # 24 failed queries out of 25, 1 success with 100% precision
+    bad_run = EvalRun(
+        id="run_curr_failures",
+        timestamp=t1,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=1,
+        failed_queries=24,
+    )
+    bad_run.metrics.append(RunMetric(metric_name="retrieval_precision", value=1.0))
+    in_memory_db.save_run(bad_run)
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert res["status"] == "execution_health_failed"
+    assert any(r["type"] == "execution_health_failed" for r in res["regressions"])
+
