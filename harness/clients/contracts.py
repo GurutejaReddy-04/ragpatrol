@@ -152,10 +152,10 @@ def normalize_citebase_response(raw_payload: dict[str, Any], latency_ms: float =
 
         score = s.rerank_score if s.rerank_score is not None else s.score
 
-        # Resolve genuine passage text if provided by the target API
-        raw_text = s.text or s.content or s.snippet or ""
-        has_passage_text = bool(raw_text and raw_text.strip())
-        text_content = raw_text.strip() if has_passage_text else ""
+        # Resolve genuine passage text if provided by the target API (strip candidates to avoid whitespace suppression)
+        candidates = [s.text, s.content, s.snippet]
+        text_content = next((c.strip() for c in candidates if isinstance(c, str) and c.strip()), "")
+        has_passage_text = bool(text_content)
 
         chunk = RetrievedChunk(
             chunk_id=cid,

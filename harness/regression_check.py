@@ -119,7 +119,7 @@ class RegressionChecker:
                     "message": f"Metric '{m_name}' has non-finite value ({m_val}) in current evaluation run.",
                 })
 
-        # 2. Execution Health Checks on current run
+        # Execution Health Checks on current run (reject total_queries <= 0 and count inconsistencies)
         curr_total = getattr(current_run, "total_queries", 0) or 0
         curr_failed = getattr(current_run, "failed_queries", 0) or 0
         curr_success = getattr(current_run, "successful_queries", 0) or 0
@@ -127,7 +127,27 @@ class RegressionChecker:
         max_failure_rate = float(self.thresholds.get("max_failure_rate", 0.05))
         min_successful_queries = int(self.thresholds.get("min_successful_queries", 1))
 
-        if curr_total > 0:
+        if curr_total <= 0:
+            regressions.append({
+                "metric": "total_queries",
+                "type": "execution_health_failed",
+                "current": curr_total,
+                "previous": None,
+                "delta": 0.0,
+                "threshold": min_successful_queries,
+                "message": f"Evaluation run contains zero or negative queries ({curr_total}). Empty evaluation runs cannot establish quality or pass health checks.",
+            })
+        elif curr_total != (curr_success + curr_failed) or curr_success < 0 or curr_failed < 0:
+            regressions.append({
+                "metric": "query_count_consistency",
+                "type": "execution_health_failed",
+                "current": curr_total,
+                "previous": curr_success + curr_failed,
+                "delta": curr_total - (curr_success + curr_failed),
+                "threshold": 0.0,
+                "message": f"Total queries ({curr_total}) does not equal sum of successful ({curr_success}) and failed ({curr_failed}) queries.",
+            })
+        else:
             failure_rate = curr_failed / curr_total
             if failure_rate > max_failure_rate:
                 regressions.append({
@@ -142,7 +162,7 @@ class RegressionChecker:
             if curr_success < min_successful_queries:
                 regressions.append({
                     "metric": "successful_queries",
-                    "type": "insufficient_sample_size",
+                    "type": "execution_health_failed",
                     "current": curr_success,
                     "previous": 0,
                     "delta": curr_success,
@@ -188,6 +208,42 @@ class RegressionChecker:
 
         previous_run = history[1]
         previous_metrics = {m.metric_name: round(m.value, 4) for m in previous_run.metrics if m.category is None}
+
+        # Validate comparison baseline for finiteness and sample integrity
+        for pb_name, pb_val in previous_metrics.items():
+            if pb_val is None or not math.isfinite(pb_val):
+                regressions.append({
+                    "metric": pb_name,
+                    "type": "invalid_baseline",
+                    "current": current_metrics.get(pb_name),
+                    "previous": pb_val,
+                    "delta": 0.0,
+                    "threshold": 0.0,
+                    "message": f"Baseline metric '{pb_name}' has non-finite value ({pb_val}). Historical comparison baseline is corrupted.",
+                })
+
+        prev_total = getattr(previous_run, "total_queries", None)
+        if prev_total is not None and prev_total <= 0:
+            regressions.append({
+                "metric": "baseline_total_queries",
+                "type": "invalid_baseline",
+                "current": curr_total,
+                "previous": prev_total,
+                "delta": 0.0,
+                "threshold": min_successful_queries,
+                "message": f"Baseline run has empty or invalid query count ({prev_total}). Cannot compare against an empty baseline.",
+            })
+
+        if any(r["type"] == "invalid_baseline" for r in regressions):
+            return {
+                "passed": False,
+                "status": "invalid_baseline",
+                "regressions": regressions,
+                "current": current_metrics,
+                "previous": previous_metrics,
+                "current_run_id": current_run.id,
+                "previous_run_id": previous_run.id,
+            }
 
         # 4. Fail-closed check: Monitored quality metrics present in previous baseline MUST exist in current run
         for core_m in GATE_CORE_METRICS:
@@ -292,6 +348,8 @@ class RegressionChecker:
         passed = len(regressions) == 0
         if passed:
             status = "passed"
+        elif any(r["type"] == "invalid_baseline" for r in regressions):
+            status = "invalid_baseline"
         elif any(r["type"] == "execution_health_failed" for r in regressions):
             status = "execution_health_failed"
         elif any(r["type"] == "missing_required_metric" for r in regressions):
@@ -330,7 +388,7 @@ class RegressionChecker:
             print("=" * 80)
             return
 
-        status_label = "PASS" if result["passed"] else "FAIL (REGRESSION DETECTED)"
+        status_label = "PASS" if result["passed"] else f"FAIL ({result.get('status', 'REGRESSION DETECTED').upper()})"
         print(f" Status: {status_label}")
         print(f" Current Run ID:  {result.get('current_run_id')}")
         print(f" Previous Run ID: {result.get('previous_run_id')}")
@@ -353,9 +411,11 @@ class RegressionChecker:
 
             delta_str = "N/A"
             thresh_str = "None"
-            if isinstance(c_val, (int, float)) and isinstance(p_val, (int, float)):
+            if isinstance(c_val, (int, float)) and isinstance(p_val, (int, float)) and math.isfinite(c_val) and math.isfinite(p_val):
                 diff = c_val - p_val
                 delta_str = f"{diff:+.4f}"
+            elif isinstance(c_val, (int, float)) and isinstance(p_val, (int, float)):
+                delta_str = "NON-FINITE"
 
             if m in reg_map:
                 thresh_str = f"LIMIT {reg_map[m]['threshold']}"
@@ -366,9 +426,12 @@ class RegressionChecker:
         print("+-------------------------+------------+------------+------------+----------------+")
 
         if result["regressions"]:
-            print("\n DETECTED REGRESSIONS:")
+            print("\n DETECTED REGRESSIONS & QUALITY GATE BLOCKERS:")
             for r in result["regressions"]:
-                print(f"  * {r['metric']}: {r['type']} of {abs(r['delta']):.4f} exceeds threshold {r['threshold']}")
+                if r.get("message"):
+                    print(f"  * [{r['type']}] {r['message']}")
+                else:
+                    print(f"  * {r['metric']}: {r['type']} of {abs(r['delta']):.4f} exceeds threshold {r['threshold']}")
             print("-" * 80)
 
 
@@ -391,11 +454,21 @@ def main() -> None:
         help="Verify that the latest run evaluated matches this expected Run ID to prevent gating on stale history.",
     )
     parser.add_argument(
+        "--require-run-id",
+        action="store_true",
+        help="Strictly require that --run-id is provided and verified.",
+    )
+    parser.add_argument(
         "--enforce-required",
         action="store_true",
         help="Strictly enforce that all stage-mandatory metrics must be present and finite.",
     )
     args = parser.parse_args()
+
+    if args.require_run_id and not args.run_id:
+        logger.error("Missing mandatory --run-id argument while --require-run-id is enabled.")
+        print("\n[ERROR] Missing mandatory --run-id argument while --require-run-id is enabled.", file=sys.stderr)
+        sys.exit(1)
 
     effective_cache_state = None if args.cache_state == "any" else args.cache_state
     req_metrics = STAGE_REQUIRED_METRICS.get(args.stage) if args.enforce_required else None
@@ -418,6 +491,11 @@ def main() -> None:
             "Regression check evaluated run '%s', which does not match expected current run '%s'. Gating aborted!",
             result.get("current_run_id"),
             args.run_id,
+        )
+        print(
+            f"\n[ERROR] Regression check evaluated run '{result.get('current_run_id')}', "
+            f"which does not match expected current run '{args.run_id}'. Gating aborted!",
+            file=sys.stderr,
         )
         sys.exit(1)
 

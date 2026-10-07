@@ -74,13 +74,35 @@ class MarkdownReportGenerator:
             "",
             "| Metric | Result | Benchmark Target | Status |",
             "| :--- | :---: | :---: | :---: |",
-            f"| **Mean LLM Judge Score** | {run.mean_llm_judge_score:.2f} / 5.0 | >= 3.50 / 5.0 | {'✅ Pass' if run.mean_llm_judge_score >= 3.50 else '⚠️ Review'} |",
-            f"| **Faithfulness Groundedness** | {run.mean_faithfulness * 100:.1f}% | >= 75.0% | {'✅ Pass' if run.mean_faithfulness >= 0.75 else '⚠️ Review'} |",
-            f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({run.hallucination_count}/{run.successful_queries} successful) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |" if run.failed_queries > 0 else f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({run.hallucination_count}/{run.total_queries}) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |",
+        ]
+
+        has_faith = getattr(run, "passage_faithfulness_available", True) and (getattr(run, "faithfulness_evaluated_queries", 0) > 0 or run.mean_faithfulness > 0.0)
+        faith_eval_count = getattr(run, "faithfulness_evaluated_queries", 0)
+
+        if has_faith:
+            if 0 < faith_eval_count < run.successful_queries:
+                denom_label = f"{run.hallucination_count}/{faith_eval_count} evaluated"
+            elif run.failed_queries > 0:
+                denom_label = f"{run.hallucination_count}/{run.successful_queries} successful"
+            else:
+                denom_label = f"{run.hallucination_count}/{run.total_queries}"
+
+            lines.extend([
+                f"| **Mean LLM Judge Score** | {run.mean_llm_judge_score:.2f} / 5.0 | >= 3.50 / 5.0 | {'✅ Pass' if run.mean_llm_judge_score >= 3.50 else '⚠️ Review'} |",
+                f"| **Faithfulness Groundedness** | {run.mean_faithfulness * 100:.1f}% | >= 75.0% | {'✅ Pass' if run.mean_faithfulness >= 0.75 else '⚠️ Review'} |",
+                f"| **Hallucination Rate** | {run.hallucination_rate * 100:.1f}% ({denom_label}) | < 10.0% | {'✅ Pass' if run.hallucination_rate < 0.10 else '⚠️ High'} |",
+            ])
+        else:
+            lines.extend([
+                "| **Mean LLM Judge Score** | N/A (Citation metadata only) | >= 3.50 / 5.0 | ℹ️ N/A |",
+                "| **Faithfulness Groundedness** | N/A (Citation metadata only) | >= 75.0% | ℹ️ N/A |",
+                "| **Hallucination Rate** | N/A (Citation metadata only) | < 10.0% | ℹ️ N/A |",
+            ])
+        lines.extend([
             "",
             "## Latency Percentile Profile",
             "",
-        ]
+        ])
 
         if cold_run:
             speedup = cold_run.latency_profile.p50_ms / run.latency_profile.p50_ms if run.latency_profile.p50_ms > 0 else 1.0

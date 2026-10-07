@@ -56,12 +56,14 @@ jobs:
         run: |
           python -m uvicorn stub_app.fake_rag_api:app --host 127.0.0.1 --port 8001 &
           sleep 2
-          python -m harness.runner --adapter stub --base-url http://127.0.0.1:8001 --stage all --cache-mode both --dry-run
+          python -m harness.runner --adapter stub --base-url http://127.0.0.1:8001 --stage all --cache-mode both --dry-run --output-run-id latest_eval_run_id.txt
 
       # 4. Automated Longitudinal Regression Gate (compares matching warm runs)
       - name: Execute Automated Quality Regression Gate
         run: |
-          python -m harness.regression_check --config default --stage all --cache-state warm --enforce-required
+          EVAL_RUN_ID=$(cat latest_eval_run_id.txt)
+          echo "Enforcing regression check on Run ID: $EVAL_RUN_ID"
+          python -m harness.regression_check --config default --stage all --cache-state warm --enforce-required --require-run-id --run-id "$EVAL_RUN_ID"
 
       # 5. Verify deliberate regression gate rejection logic
       - name: Verify Quality Gate Failure on Deliberate Regression

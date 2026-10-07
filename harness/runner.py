@@ -100,6 +100,7 @@ class QuestionEvalSummary(BaseModel):
 
 class StageRunResult(BaseModel):
     """Aggregate result from an evaluation stage pass."""
+    run_id: str = ""
     config_name: str
     cache_state: str  # cold | warm
     stage: str
@@ -109,6 +110,7 @@ class StageRunResult(BaseModel):
     query_success_rate: float = 1.0
     query_failure_rate: float = 0.0
     passage_faithfulness_available: bool = True
+    faithfulness_evaluated_queries: int = 0
     mean_precision: float
     mean_recall: float
     mean_f1: float
@@ -186,6 +188,7 @@ class EvaluationRunner:
         config_name: str = "default",
         dry_run: bool = False,
         strict_persistence: bool = True,
+        run_id: Optional[str] = None,
     ) -> StageRunResult:
         """
         Execute an evaluation pass across the question dataset.
@@ -295,16 +298,30 @@ class EvaluationRunner:
         total_q = len(summaries)
         query_success_rate = round(n_success / total_q, 4) if total_q else 0.0
         query_failure_rate = round((total_q - n_success) / total_q, 4) if total_q else 0.0
-        has_any_passage = any(s.passage_faithfulness_available for s in successful) if successful else False
+
+        # Aggregate faithfulness ONLY across queries with passage-level evaluation
+        faith_evaluated = [s for s in successful if s.passage_faithfulness_available]
+        n_faith = len(faith_evaluated)
+        has_passage_faithfulness = n_faith > 0
 
         mean_precision = sum(s.precision for s in successful) / n_success if n_success else 0.0
         mean_recall = sum(s.recall for s in successful) / n_success if n_success else 0.0
         mean_f1 = sum(s.f1 for s in successful) / n_success if n_success else 0.0
-        mean_faithfulness = sum(s.faithfulness_score for s in successful) / n_success if n_success else 0.0
-        mean_embedding_similarity = sum(s.embedding_similarity for s in successful) / n_success if n_success else 0.0
-        mean_llm_judge_score = sum(s.llm_judge_score for s in successful) / n_success if n_success else 0.0
-        hallucinations = [s for s in successful if s.is_hallucination]
-        hallucination_rate = len(hallucinations) / n_success if n_success else 0.0
+
+        if n_faith > 0:
+            mean_faithfulness = sum(s.faithfulness_score for s in faith_evaluated) / n_faith
+            mean_embedding_similarity = sum(s.embedding_similarity for s in faith_evaluated) / n_faith
+            mean_llm_judge_score = sum(s.llm_judge_score for s in faith_evaluated) / n_faith
+            hallucinations = [s for s in faith_evaluated if s.is_hallucination]
+            hallucination_rate = len(hallucinations) / n_faith
+            hallucination_count = len(hallucinations)
+        else:
+            mean_faithfulness = 0.0
+            mean_embedding_similarity = 0.0
+            mean_llm_judge_score = 0.0
+            hallucinations = []
+            hallucination_rate = 0.0
+            hallucination_count = 0
 
         lat_profile = self.latency_profiler.compute_percentiles(latencies)
 
@@ -314,18 +331,24 @@ class EvaluationRunner:
         for cat in sorted(categories):
             cat_items = [s for s in successful if s.category == cat]
             cn = len(cat_items)
+            cat_faith = [s for s in cat_items if s.passage_faithfulness_available]
+            cfn = len(cat_faith)
             cat_metrics[cat] = {
                 "count": cn,
                 "precision": round(sum(s.precision for s in cat_items) / cn, 4) if cn else 0.0,
                 "recall": round(sum(s.recall for s in cat_items) / cn, 4) if cn else 0.0,
                 "f1": round(sum(s.f1 for s in cat_items) / cn, 4) if cn else 0.0,
-                "faithfulness": round(sum(s.faithfulness_score for s in cat_items) / cn, 4) if cn else 0.0,
-                "embedding_similarity": round(sum(s.embedding_similarity for s in cat_items) / cn, 4) if cn else 0.0,
-                "llm_judge_score": round(sum(s.llm_judge_score for s in cat_items) / cn, 4) if cn else 0.0,
-                "hallucination_rate": round(sum(1 for s in cat_items if s.is_hallucination) / cn, 4) if cn else 0.0,
+                "faithfulness": round(sum(s.faithfulness_score for s in cat_faith) / cfn, 4) if cfn else 0.0,
+                "embedding_similarity": round(sum(s.embedding_similarity for s in cat_faith) / cfn, 4) if cfn else 0.0,
+                "llm_judge_score": round(sum(s.llm_judge_score for s in cat_faith) / cfn, 4) if cfn else 0.0,
+                "hallucination_rate": round(sum(1 for s in cat_faith if s.is_hallucination) / cfn, 4) if cfn else 0.0,
+                "faithfulness_count": cfn,
             }
 
+        effective_run_id = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
         run_res = StageRunResult(
+            run_id=effective_run_id,
             config_name=config_name,
             cache_state=cache_state,
             stage=stage,
@@ -334,14 +357,15 @@ class EvaluationRunner:
             failed_queries=total_q - n_success,
             query_success_rate=query_success_rate,
             query_failure_rate=query_failure_rate,
-            passage_faithfulness_available=has_any_passage,
+            passage_faithfulness_available=has_passage_faithfulness,
+            faithfulness_evaluated_queries=n_faith,
             mean_precision=round(mean_precision, 4),
             mean_recall=round(mean_recall, 4),
             mean_f1=round(mean_f1, 4),
             mean_faithfulness=round(mean_faithfulness, 4),
             mean_embedding_similarity=round(mean_embedding_similarity, 4),
             mean_llm_judge_score=round(mean_llm_judge_score, 4),
-            hallucination_count=len(hallucinations),
+            hallucination_count=hallucination_count,
             hallucination_rate=round(hallucination_rate, 4),
             latency_profile=lat_profile,
             category_metrics=cat_metrics,
@@ -349,14 +373,13 @@ class EvaluationRunner:
         )
 
         # Persist run and associated metrics to database
-        run_id = f"run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         git_sha = get_git_commit_sha()
 
         benchmark_id = Path(self.settings.testset.path).stem if hasattr(self.settings, "testset") else "citebase_25"
         judge_model = getattr(getattr(self.settings, "judge", None), "model", "gemini-2.5-flash")
 
         run_data = {
-            "id": run_id,
+            "id": effective_run_id,
             "timestamp": datetime.now(timezone.utc),
             "config_name": config_name,
             "git_commit_sha": git_sha,
@@ -382,12 +405,13 @@ class EvaluationRunner:
             {"metric_name": "latency_p99", "value": run_res.latency_profile.p99_ms, "category": None},
             {"metric_name": "latency_mean", "value": run_res.latency_profile.mean_ms, "category": None},
         ]
-        if run_res.passage_faithfulness_available:
+        if run_res.passage_faithfulness_available and run_res.faithfulness_evaluated_queries > 0:
             metrics_data.extend([
                 {"metric_name": "faithfulness_avg", "value": run_res.mean_faithfulness, "category": None},
                 {"metric_name": "embedding_similarity_avg", "value": run_res.mean_embedding_similarity, "category": None},
                 {"metric_name": "llm_judge_score_avg", "value": run_res.mean_llm_judge_score, "category": None},
                 {"metric_name": "hallucination_rate", "value": run_res.hallucination_rate, "category": None},
+                {"metric_name": "faithfulness_coverage", "value": round(run_res.faithfulness_evaluated_queries / run_res.successful_queries, 4) if run_res.successful_queries else 0.0, "category": None},
             ])
 
         for cat, vals in run_res.category_metrics.items():
@@ -400,7 +424,7 @@ class EvaluationRunner:
             metrics_data.append(
                 {"metric_name": "retrieval_f1", "value": vals["f1"], "category": cat}
             )
-            if run_res.passage_faithfulness_available:
+            if run_res.passage_faithfulness_available and vals.get("faithfulness_count", 0) > 0:
                 metrics_data.append(
                     {"metric_name": "faithfulness_avg", "value": vals["faithfulness"], "category": cat}
                 )
@@ -431,13 +455,13 @@ class EvaluationRunner:
 
         try:
             self.db.save_run(run_data, question_data, metrics_data)
-            logger.info("Persisted run '%s' to database.", run_id)
+            logger.info("Persisted run '%s' to database.", effective_run_id)
         except Exception as e:
-            logger.error("Failed to persist evaluation run '%s' to database: %s", run_id, e)
+            logger.error("Failed to persist evaluation run '%s' to database: %s", effective_run_id, e)
             if strict_persistence:
                 from harness.exceptions import DatabasePersistenceError
                 raise DatabasePersistenceError(
-                    f"Failed to persist evaluation run '{run_id}' to database: {e}"
+                    f"Failed to persist evaluation run '{effective_run_id}' to database: {e}"
                 ) from e
 
         return run_res
@@ -455,11 +479,18 @@ class EvaluationRunner:
         print(f" Mean Recall:        {run.mean_recall * 100:.1f}%")
         print(f" Mean F1:            {run.mean_f1 * 100:.1f}%")
         if run.stage in ("faithfulness", "latency", "all"):
-            print(f" Mean Faithfulness:  {run.mean_faithfulness * 100:.1f}%")
-            print(
-                f" Hallucination Rate: {run.hallucination_rate * 100:.1f}% "
-                f"({run.hallucination_count}/{run.successful_queries})"
-            )
+            if run.passage_faithfulness_available and run.faithfulness_evaluated_queries > 0:
+                print(
+                    f" Mean Faithfulness:  {run.mean_faithfulness * 100:.1f}% "
+                    f"({run.faithfulness_evaluated_queries}/{run.successful_queries} evaluated)"
+                )
+                print(
+                    f" Hallucination Rate: {run.hallucination_rate * 100:.1f}% "
+                    f"({run.hallucination_count}/{run.faithfulness_evaluated_queries})"
+                )
+            else:
+                print(" Mean Faithfulness:  [Unavailable - citation metadata only, no passage text]")
+                print(" Hallucination Rate: [Unavailable - citation metadata only, no passage text]")
 
         p = run.latency_profile
         print(
@@ -767,6 +798,11 @@ def main() -> None:
         dest="strict_persistence",
         help="Permit execution to continue even if database persistence fails.",
     )
+    parser.add_argument(
+        "--output-run-id",
+        default=None,
+        help="File path to write the evaluated target run ID for downstream regression gating verification.",
+    )
     args = parser.parse_args()
 
     # Automatically route to stub testset if stub adapter is active and default testset was untouched
@@ -843,12 +879,17 @@ def main() -> None:
 
     # Save artifact reports
     target_result = warm_result or cold_result
-    if target_result and args.report != "none":
-        runner.save_run_report(
-            run_result=target_result,
-            format_type=args.report,
-            cold_result=cold_result if cold_result != target_result else None,
-        )
+    if target_result:
+        if args.output_run_id:
+            Path(args.output_run_id).write_text(target_result.run_id, encoding="utf-8")
+            logger.info("Saved evaluation run ID '%s' to '%s'", target_result.run_id, args.output_run_id)
+
+        if args.report != "none":
+            runner.save_run_report(
+                run_result=target_result,
+                format_type=args.report,
+                cold_result=cold_result if cold_result != target_result else None,
+            )
 
     sys.exit(0)
 
