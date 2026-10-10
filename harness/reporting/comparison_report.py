@@ -92,6 +92,31 @@ class ComparisonReporter:
                 val_a = getattr(result_a, attr, 0.0)
                 val_b = getattr(result_b, attr, 0.0)
 
+            # Check if faithfulness was evaluated for both configurations
+            if attr == "mean_faithfulness":
+                faith_a_eval = (getattr(result_a, "faithfulness_evaluated_queries", 0) > 0) or (
+                    getattr(result_a, "stage", "") in ("faithfulness", "latency", "all")
+                    and getattr(result_a, "passage_faithfulness_available", True)
+                    and getattr(result_a, "mean_faithfulness", 0.0) > 0.0
+                )
+                faith_b_eval = (getattr(result_b, "faithfulness_evaluated_queries", 0) > 0) or (
+                    getattr(result_b, "stage", "") in ("faithfulness", "latency", "all")
+                    and getattr(result_b, "passage_faithfulness_available", True)
+                    and getattr(result_b, "mean_faithfulness", 0.0) > 0.0
+                )
+                if not (faith_a_eval and faith_b_eval):
+                    disp_val_a = val_a if faith_a_eval else "N/A"
+                    disp_val_b = val_b if faith_b_eval else "N/A"
+                    metrics_rows.append({
+                        "metric": metric_label,
+                        "val_a": disp_val_a,
+                        "val_b": disp_val_b,
+                        "higher_is_better": higher_is_better,
+                        "unit": unit,
+                        "winner": "N/A",
+                    })
+                    continue
+
             # Determine winner
             diff = val_a - val_b
             if abs(diff) < 1e-4:
@@ -113,18 +138,22 @@ class ComparisonReporter:
                 "winner": winner,
             })
 
+        total_eval = len([r for r in metrics_rows if r["winner"] != "N/A"])
         overall_winner = (
             config_a_name if wins_a > wins_b
             else config_b_name if wins_b > wins_a
-            else "Tie"
+            else "Tie" if total_eval > 0
+            else "N/A"
         )
-        total_eval = len(metrics_rows)
-        summary_text = (
-            f"Config '{config_a_name}' wins on {wins_a}/{total_eval} metrics. "
-            f"Config '{config_b_name}' wins on {wins_b}/{total_eval} metrics."
-        )
-        if ties > 0:
-            summary_text += f" ({ties} ties)"
+        if total_eval == 0:
+            summary_text = "No comparable metrics were evaluated."
+        else:
+            summary_text = (
+                f"Config '{config_a_name}' wins on {wins_a}/{total_eval} metrics. "
+                f"Config '{config_b_name}' wins on {wins_b}/{total_eval} metrics."
+            )
+            if ties > 0:
+                summary_text += f" ({ties} ties)"
 
         # 3. Category breakdown
         all_categories = sorted(set(result_a.category_metrics.keys()) | set(result_b.category_metrics.keys()))
@@ -178,13 +207,18 @@ class ComparisonReporter:
         for row in report["metrics_comparison"]:
             unit = row["unit"]
             winner = row["winner"]
+            is_numeric_a = isinstance(row["val_a"], (int, float))
+            is_numeric_b = isinstance(row["val_b"], (int, float))
 
-            if unit == "%":
-                str_a = f"{row['val_a'] * 100:.1f}%"
-                str_b = f"{row['val_b'] * 100:.1f}%"
+            if is_numeric_a:
+                str_a = f"{row['val_a'] * 100:.1f}%" if unit == "%" else f"{row['val_a']:.1f} ms"
             else:
-                str_a = f"{row['val_a']:.1f} ms"
-                str_b = f"{row['val_b']:.1f} ms"
+                str_a = str(row["val_a"])
+
+            if is_numeric_b:
+                str_b = f"{row['val_b'] * 100:.1f}%" if unit == "%" else f"{row['val_b']:.1f} ms"
+            else:
+                str_b = str(row["val_b"])
 
             # Highlight the winner
             disp_a = f"* {str_a}" if winner == cfg_a else f"  {str_a}"
@@ -206,8 +240,13 @@ class ComparisonReporter:
             a = data["config_a"]
             b = data["config_b"]
 
-            fmt_a = f"{a.get('precision', 0)*100:.0f}% / {a.get('recall', 0)*100:.0f}% / {a.get('f1', 0)*100:.0f}% / {a.get('faithfulness', 0)*100:.0f}%"
-            fmt_b = f"{b.get('precision', 0)*100:.0f}% / {b.get('recall', 0)*100:.0f}% / {b.get('f1', 0)*100:.0f}% / {b.get('faithfulness', 0)*100:.0f}%"
+            faith_a = a.get("faithfulness")
+            faith_b = b.get("faithfulness")
+            faith_str_a = f"{faith_a*100:.0f}%" if faith_a is not None and a.get("faithfulness_count", 1) > 0 else "N/A"
+            faith_str_b = f"{faith_b*100:.0f}%" if faith_b is not None and b.get("faithfulness_count", 1) > 0 else "N/A"
+
+            fmt_a = f"{a.get('precision', 0)*100:.0f}% / {a.get('recall', 0)*100:.0f}% / {a.get('f1', 0)*100:.0f}% / {faith_str_a}"
+            fmt_b = f"{b.get('precision', 0)*100:.0f}% / {b.get('recall', 0)*100:.0f}% / {b.get('f1', 0)*100:.0f}% / {faith_str_b}"
 
             print(f"| {cat:<10} | {fmt_a:<30} | {fmt_b:<30} |")
 

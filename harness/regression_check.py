@@ -26,6 +26,8 @@ DEFAULT_THRESHOLDS = {
     "retrieval_recall_drop": 0.05,
     "retrieval_f1_drop": 0.05,
     "faithfulness_avg_drop": 0.10,
+    "faithfulness_coverage_drop": 0.10,  # 10% maximum drop in evaluated coverage
+    "min_faithfulness_coverage": 0.50,   # At least 50% coverage required when passage faithfulness is monitored
     "latency_p95_increase": 0.20,  # 20% relative increase
     "query_success_rate_drop": 0.05,
     "max_failure_rate": 0.05,  # 5% maximum allowed query failure rate
@@ -37,12 +39,13 @@ GATE_CORE_METRICS = {
     "retrieval_recall",
     "retrieval_f1",
     "faithfulness_avg",
+    "faithfulness_coverage",
     "latency_p95",
 }
 
 STAGE_REQUIRED_METRICS: dict[str, list[str]] = {
     "retrieval": ["retrieval_precision", "retrieval_recall", "retrieval_f1"],
-    "faithfulness": ["faithfulness_avg"],
+    "faithfulness": ["faithfulness_avg", "faithfulness_coverage"],
     "latency": ["latency_p95"],
     "all": ["retrieval_precision", "retrieval_recall", "retrieval_f1", "latency_p95"],
 }
@@ -93,11 +96,19 @@ class RegressionChecker:
         )
 
         if not history:
-            logger.info("No runs found in database for config='%s', stage='%s', cache='%s'.", config_name, stage, cache_state)
+            logger.warning("No evaluation runs found in database for config='%s', stage='%s', cache='%s'.", config_name, stage, cache_state)
             return {
-                "passed": True,
-                "status": "no_prior_run",
-                "regressions": [],
+                "passed": False,
+                "status": "no_runs_found",
+                "regressions": [{
+                    "metric": "run_history",
+                    "type": "no_runs_found",
+                    "current": 0,
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": 1.0,
+                    "message": f"No evaluation runs found matching config='{config_name}', stage='{stage}', cache_state='{cache_state or 'any'}'. Cannot evaluate quality gate without runs.",
+                }],
                 "current": {},
                 "previous": {},
             }
@@ -185,9 +196,27 @@ class RegressionChecker:
                         "message": f"Mandatory metric '{req}' is missing or non-finite in current evaluation run.",
                     })
 
+        # Minimum Faithfulness Coverage Validation
+        if "faithfulness_coverage" in current_metrics:
+            min_cov = float(self.thresholds.get("min_faithfulness_coverage", 0.50))
+            if current_metrics["faithfulness_coverage"] < min_cov:
+                regressions.append({
+                    "metric": "faithfulness_coverage",
+                    "type": "insufficient_coverage",
+                    "current": current_metrics["faithfulness_coverage"],
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": min_cov,
+                    "message": f"Faithfulness evaluation coverage {current_metrics['faithfulness_coverage']*100:.1f}% is below required minimum threshold of {min_cov*100:.1f}%.",
+                })
+
         if len(history) < 2:
             if regressions:
-                status = "execution_health_failed" if any(r["type"] == "execution_health_failed" for r in regressions) else "missing_required_metric"
+                status = (
+                    "execution_health_failed"
+                    if any(r["type"] in ("execution_health_failed", "insufficient_coverage") for r in regressions)
+                    else "missing_required_metric"
+                )
                 return {
                     "passed": False,
                     "status": status,
@@ -222,8 +251,12 @@ class RegressionChecker:
                     "message": f"Baseline metric '{pb_name}' has non-finite value ({pb_val}). Historical comparison baseline is corrupted.",
                 })
 
-        prev_total = getattr(previous_run, "total_queries", None)
-        if prev_total is not None and prev_total <= 0:
+        # Validate baseline sample count and count consistency
+        prev_total = getattr(previous_run, "total_queries", 0) or 0
+        prev_failed = getattr(previous_run, "failed_queries", 0) or 0
+        prev_success = getattr(previous_run, "successful_queries", 0) or 0
+
+        if prev_total <= 0:
             regressions.append({
                 "metric": "baseline_total_queries",
                 "type": "invalid_baseline",
@@ -233,6 +266,38 @@ class RegressionChecker:
                 "threshold": min_successful_queries,
                 "message": f"Baseline run has empty or invalid query count ({prev_total}). Cannot compare against an empty baseline.",
             })
+        elif prev_total != (prev_success + prev_failed) or prev_success < 0 or prev_failed < 0:
+            regressions.append({
+                "metric": "baseline_query_count_consistency",
+                "type": "invalid_baseline",
+                "current": curr_total,
+                "previous": prev_total,
+                "delta": 0.0,
+                "threshold": 0.0,
+                "message": f"Baseline total queries ({prev_total}) does not equal sum of successful ({prev_success}) and failed ({prev_failed}) queries.",
+            })
+        else:
+            prev_failure_rate = prev_failed / prev_total
+            if prev_failure_rate > max_failure_rate:
+                regressions.append({
+                    "metric": "baseline_query_failure_rate",
+                    "type": "invalid_baseline",
+                    "current": 0.0,
+                    "previous": round(prev_failure_rate, 4),
+                    "delta": 0.0,
+                    "threshold": max_failure_rate,
+                    "message": f"Baseline query failure rate {prev_failure_rate*100:.1f}% ({prev_failed}/{prev_total}) exceeds maximum allowed threshold of {max_failure_rate*100:.1f}%. Corrupted baseline.",
+                })
+            if prev_success < min_successful_queries:
+                regressions.append({
+                    "metric": "baseline_successful_queries",
+                    "type": "invalid_baseline",
+                    "current": curr_success,
+                    "previous": prev_success,
+                    "delta": 0.0,
+                    "threshold": min_successful_queries,
+                    "message": f"Baseline successful query count {prev_success} is below required minimum sample size {min_successful_queries}.",
+                })
 
         if any(r["type"] == "invalid_baseline" for r in regressions):
             return {
@@ -345,12 +410,27 @@ class RegressionChecker:
                     "threshold": max_drop,
                 })
 
+        # Faithfulness Coverage Gating
+        if "faithfulness_coverage" in current_metrics and "faithfulness_coverage" in previous_metrics:
+            cov_drop = previous_metrics["faithfulness_coverage"] - current_metrics["faithfulness_coverage"]
+            max_cov_drop = self.thresholds.get("faithfulness_coverage_drop", 0.10)
+            if cov_drop > max_cov_drop:
+                regressions.append({
+                    "metric": "faithfulness_coverage",
+                    "type": "coverage_drop",
+                    "current": current_metrics["faithfulness_coverage"],
+                    "previous": previous_metrics["faithfulness_coverage"],
+                    "delta": -round(cov_drop, 4),
+                    "threshold": max_cov_drop,
+                    "message": f"Faithfulness evaluation coverage dropped by {cov_drop*100:.1f}% ({previous_metrics['faithfulness_coverage']*100:.1f}% -> {current_metrics['faithfulness_coverage']*100:.1f}%), exceeding limit of {max_cov_drop*100:.1f}%.",
+                })
+
         passed = len(regressions) == 0
         if passed:
             status = "passed"
         elif any(r["type"] == "invalid_baseline" for r in regressions):
             status = "invalid_baseline"
-        elif any(r["type"] == "execution_health_failed" for r in regressions):
+        elif any(r["type"] in ("execution_health_failed", "insufficient_coverage") for r in regressions):
             status = "execution_health_failed"
         elif any(r["type"] == "missing_required_metric" for r in regressions):
             status = "missing_required_metric"
@@ -463,6 +543,12 @@ def main() -> None:
         action="store_true",
         help="Strictly enforce that all stage-mandatory metrics must be present and finite.",
     )
+    parser.add_argument(
+        "--min-faithfulness-coverage",
+        type=float,
+        default=None,
+        help="Minimum required ratio of queries evaluated for passage faithfulness (0.0 to 1.0).",
+    )
     args = parser.parse_args()
 
     if args.require_run_id and not args.run_id:
@@ -472,7 +558,11 @@ def main() -> None:
 
     effective_cache_state = None if args.cache_state == "any" else args.cache_state
     req_metrics = STAGE_REQUIRED_METRICS.get(args.stage) if args.enforce_required else None
-    checker = RegressionChecker()
+    threshold_overrides = {}
+    if args.min_faithfulness_coverage is not None:
+        threshold_overrides["min_faithfulness_coverage"] = args.min_faithfulness_coverage
+
+    checker = RegressionChecker(thresholds=threshold_overrides or None)
     result = checker.check(
         config_name=args.config,
         stage=args.stage,

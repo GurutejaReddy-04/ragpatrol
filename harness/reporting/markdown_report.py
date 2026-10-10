@@ -135,9 +135,13 @@ class MarkdownReportGenerator:
         for cat, vals in run.category_metrics.items():
             emb_val = vals.get("embedding_similarity", 0.0)
             judge_val = vals.get("llm_judge_score", 0.0)
+            cat_faith_eval = has_faith and (vals.get("faithfulness_count", 1) > 0)
+            cat_faith_str = f"{vals['faithfulness']*100:.1f}%" if cat_faith_eval else "N/A"
+            cat_judge_str = f"{judge_val:.1f}" if cat_faith_eval else "N/A"
+            cat_halluc_str = f"{vals['hallucination_rate']*100:.1f}%" if cat_faith_eval else "N/A"
             lines.append(
                 f"| `{cat}` | {vals['count']} | {vals['precision']*100:.1f}% | {vals['recall']*100:.1f}% | "
-                f"{vals['f1']*100:.1f}% | {vals['faithfulness']*100:.1f}% | {emb_val:.2f} | {judge_val:.1f} | {vals['hallucination_rate']*100:.1f}% |"
+                f"{vals['f1']*100:.1f}% | {cat_faith_str} | {emb_val:.2f} | {cat_judge_str} | {cat_halluc_str} |"
             )
         lines.append("")
 
@@ -175,9 +179,11 @@ class MarkdownReportGenerator:
         ])
         for q in run.question_summaries:
             flag_icon = "⚠️ YES" if q.is_hallucination else "NO"
+            q_faith_eval = getattr(q, "faithfulness_evaluated", has_faith)
+            q_faith_str = f"{q.faithfulness_score:.2f}" if q_faith_eval else "N/A"
             lines.append(
                 f"| `{q.id}` | `{q.category}` | {q.precision:.2f} | {q.recall:.2f} | {q.f1:.2f} | "
-                f"{q.faithfulness_score:.2f} | {q.latency_ms:.1f} ms | {flag_icon} |"
+                f"{q_faith_str} | {q.latency_ms:.1f} ms | {flag_icon} |"
             )
         lines.extend([
             "",
@@ -239,18 +245,30 @@ class MarkdownReportGenerator:
         for row in comparison.get("metrics_comparison", []):
             unit = row["unit"]
             row_winner = row["winner"]
-            diff = row["val_a"] - row["val_b"]
+            is_numeric_a = isinstance(row["val_a"], (int, float))
+            is_numeric_b = isinstance(row["val_b"], (int, float))
 
-            if unit == "%":
-                str_a = f"{row['val_a'] * 100:.1f}%"
-                str_b = f"{row['val_b'] * 100:.1f}%"
-                diff_str = f"{diff * 100:+.1f}%"
+            if is_numeric_a and is_numeric_b:
+                diff = row["val_a"] - row["val_b"]
+                if unit == "%":
+                    str_a = f"{row['val_a'] * 100:.1f}%"
+                    str_b = f"{row['val_b'] * 100:.1f}%"
+                    diff_str = f"{diff * 100:+.1f}%"
+                else:
+                    str_a = f"{row['val_a']:.1f} ms"
+                    str_b = f"{row['val_b']:.1f} ms"
+                    diff_str = f"{diff:+.1f} ms"
             else:
-                str_a = f"{row['val_a']:.1f} ms"
-                str_b = f"{row['val_b']:.1f} ms"
-                diff_str = f"{diff:+.1f} ms"
+                str_a = f"{row['val_a'] * 100:.1f}%" if is_numeric_a and unit == "%" else f"{row['val_a']:.1f} ms" if is_numeric_a else str(row["val_a"])
+                str_b = f"{row['val_b'] * 100:.1f}%" if is_numeric_b and unit == "%" else f"{row['val_b']:.1f} ms" if is_numeric_b else str(row["val_b"])
+                diff_str = "N/A"
 
-            winner_display = f"🏆 **`{row_winner}`**" if row_winner != "Tie" else "🤝 Tie"
+            if row_winner == "Tie":
+                winner_display = "🤝 Tie"
+            elif row_winner == "N/A":
+                winner_display = "ℹ️ N/A"
+            else:
+                winner_display = f"🏆 **`{row_winner}`**"
             lines.append(f"| **{row['metric']}** | {str_a} | {str_b} | {diff_str} | {winner_display} |")
 
         lines.extend([
@@ -267,7 +285,11 @@ class MarkdownReportGenerator:
             lines.append(f"| `{cat}` | **Precision** | {a.get('precision', 0)*100:.1f}% | {b.get('precision', 0)*100:.1f}% |")
             lines.append(f"| `{cat}` | **Recall** | {a.get('recall', 0)*100:.1f}% | {b.get('recall', 0)*100:.1f}% |")
             lines.append(f"| `{cat}` | **F1 Score** | {a.get('f1', 0)*100:.1f}% | {b.get('f1', 0)*100:.1f}% |")
-            lines.append(f"| `{cat}` | **Faithfulness** | {a.get('faithfulness', 0)*100:.1f}% | {b.get('faithfulness', 0)*100:.1f}% |")
+            faith_a = a.get("faithfulness")
+            faith_b = b.get("faithfulness")
+            faith_str_a = f"{faith_a*100:.1f}%" if faith_a is not None and a.get("faithfulness_count", 1) > 0 else "N/A"
+            faith_str_b = f"{faith_b*100:.1f}%" if faith_b is not None and b.get("faithfulness_count", 1) > 0 else "N/A"
+            lines.append(f"| `{cat}` | **Faithfulness** | {faith_str_a} | {faith_str_b} |")
 
         lines.append("")
         return "\n".join(lines)

@@ -546,3 +546,271 @@ def test_regression_check_cli_run_id_verification(in_memory_db, monkeypatch) -> 
         regression_check.main()
     assert exc_info.value.code == 0
 
+
+def test_runner_stage_retrieval_does_not_evaluate_or_persist_faithfulness(mock_runner: EvaluationRunner) -> None:
+    """Stage 'retrieval' must not evaluate or persist faithfulness even when passage text is present."""
+    from harness.clients.contracts import RAGResponse, RetrievedChunk
+    from harness.storage.models import EvalRun
+
+    questions = [
+        {"id": "q1", "question": "What is indexing?", "ground_truth_chunk_ids": ["chunk_1"]}
+    ]
+
+    mock_runner.client.query = MagicMock(return_value=RAGResponse(
+        answer="Indexing optimizes lookups.",
+        retrieved_chunks=[
+            RetrievedChunk(
+                chunk_id="chunk_1",
+                source_doc="index.pdf",
+                text="Indexing optimizes lookups in database tables.",
+                score=0.95,
+                metadata={"is_citation_metadata_only": False},
+            )
+        ],
+        latency_ms=15.0,
+    ))
+
+    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, patch.object(mock_runner, "faithfulness_scorer") as mock_faith:
+        mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
+
+        res = mock_runner.execute_pass(
+            questions=questions,
+            stage="retrieval",
+            cache_state="warm",
+            config_name="retrieval_only",
+            dry_run=True,
+            strict_persistence=True,
+        )
+
+        mock_faith.score.assert_not_called()
+
+    assert res.passage_faithfulness_available is True
+    assert res.faithfulness_evaluated_queries == 0
+    assert len(res.question_summaries) == 1
+    assert res.question_summaries[0].faithfulness_evaluated is False
+
+    # Check database persistence: faithfulness_avg must NOT be recorded
+    saved_run = mock_runner.db.get_run_by_id(res.run_id)
+    assert saved_run is not None
+    saved_metric_names = [m.metric_name for m in saved_run.metrics]
+    assert "retrieval_precision" in saved_metric_names
+    assert "faithfulness_avg" not in saved_metric_names
+    assert "faithfulness_coverage" not in saved_metric_names
+
+
+def test_regression_checker_faithfulness_coverage_drop_gate(in_memory_db) -> None:
+    """Faithfulness coverage drop exceeding threshold must trigger gate regression."""
+    from datetime import datetime, timezone, timedelta
+    from harness.regression_check import RegressionChecker
+    from harness.storage.models import EvalRun, RunMetric
+
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+    t1 = datetime.now(timezone.utc)
+
+    # Baseline: 100% evaluated coverage
+    baseline_run = EvalRun(
+        id="run_base_cov",
+        timestamp=t0,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    baseline_run.metrics.extend([
+        RunMetric(metric_name="retrieval_precision", value=0.85),
+        RunMetric(metric_name="faithfulness_coverage", value=1.0),
+        RunMetric(metric_name="faithfulness_avg", value=0.90),
+    ])
+    in_memory_db.save_run(baseline_run)
+
+    # Current run: only 20% evaluated coverage (80% drop)
+    current_run = EvalRun(
+        id="run_curr_cov",
+        timestamp=t1,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    current_run.metrics.extend([
+        RunMetric(metric_name="retrieval_precision", value=0.85),
+        RunMetric(metric_name="faithfulness_coverage", value=0.20),
+        RunMetric(metric_name="faithfulness_avg", value=0.90),
+    ])
+    in_memory_db.save_run(current_run)
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert any(r["metric"] == "faithfulness_coverage" and r["type"] == "coverage_drop" for r in res["regressions"])
+
+
+def test_regression_checker_min_faithfulness_coverage_gate(in_memory_db) -> None:
+    """Faithfulness coverage below minimum threshold must trigger gate regression."""
+    from datetime import datetime, timezone
+    from harness.regression_check import RegressionChecker
+    from harness.storage.models import EvalRun, RunMetric
+
+    now = datetime.now(timezone.utc)
+    current_run = EvalRun(
+        id="run_low_cov",
+        timestamp=now,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    current_run.metrics.extend([
+        RunMetric(metric_name="retrieval_precision", value=0.85),
+        RunMetric(metric_name="faithfulness_coverage", value=0.35),  # Below default min 0.50
+    ])
+    in_memory_db.save_run(current_run)
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert res["status"] == "execution_health_failed"
+    assert any(r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage" for r in res["regressions"])
+
+
+def test_reporting_unavailable_faithfulness_renders_na_and_safe_comparison() -> None:
+    """Reports render N/A for unavailable faithfulness and comparisons do not misattribute wins."""
+    from harness.reporting.comparison_report import ComparisonReporter
+    from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+
+    res_evaluated = StageRunResult(
+        config_name="full_rag",
+        cache_state="warm",
+        stage="all",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+        passage_faithfulness_available=True,
+        faithfulness_evaluated_queries=1,
+        mean_precision=0.90,
+        mean_recall=0.85,
+        mean_f1=0.87,
+        mean_faithfulness=0.92,
+        mean_embedding_similarity=0.88,
+        mean_llm_judge_score=4.5,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(p50_ms=50.0, p95_ms=80.0, p99_ms=90.0, mean_ms=55.0, std_ms=5.0),
+        category_metrics={"cat_a": {"count": 1, "precision": 0.90, "recall": 0.85, "f1": 0.87, "faithfulness": 0.92, "faithfulness_count": 1, "hallucination_rate": 0.0}},
+        question_summaries=[
+            QuestionEvalSummary(id="q1", category="cat_a", question="Q?", precision=0.90, recall=0.85, f1=0.87, faithfulness_score=0.92, latency_ms=50.0, is_hallucination=False, passage_faithfulness_available=True, faithfulness_evaluated=True)
+        ],
+    )
+
+    res_citations_only = StageRunResult(
+        config_name="cite_only",
+        cache_state="warm",
+        stage="retrieval",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+        passage_faithfulness_available=False,
+        faithfulness_evaluated_queries=0,
+        mean_precision=0.80,
+        mean_recall=0.80,
+        mean_f1=0.80,
+        mean_faithfulness=0.0,
+        mean_embedding_similarity=0.0,
+        mean_llm_judge_score=0.0,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(p50_ms=40.0, p95_ms=60.0, p99_ms=70.0, mean_ms=45.0, std_ms=4.0),
+        category_metrics={"cat_a": {"count": 1, "precision": 0.80, "recall": 0.80, "f1": 0.80, "faithfulness": 0.0, "faithfulness_count": 0, "hallucination_rate": 0.0}},
+        question_summaries=[
+            QuestionEvalSummary(id="q1", category="cat_a", question="Q?", precision=0.80, recall=0.80, f1=0.80, faithfulness_score=0.0, latency_ms=40.0, is_hallucination=False, passage_faithfulness_available=False, faithfulness_evaluated=False)
+        ],
+    )
+
+    # 1. Single run HTML report renders N/A for citations-only
+    html_single = HTMLReportGenerator.generate_run_report(res_citations_only)
+    assert ">N/A<" in html_single or "N/A" in html_single
+
+    # 2. Comparison between evaluated and citations-only
+    comp = ComparisonReporter.compare("full_rag", res_evaluated, "cite_only", res_citations_only)
+    faith_row = next(r for r in comp["metrics_comparison"] if r["metric"] == "Faithfulness")
+    assert faith_row["val_b"] == "N/A"
+    assert faith_row["winner"] == "N/A"
+
+    # Faithfulness must not count towards wins (total evaluated = 6, not 7)
+    assert comp["wins_a"] + comp["wins_b"] + comp["ties"] == 6
+
+    # 3. Reports render cleanly without TypeError on difference arithmetic
+    md_comp = MarkdownReportGenerator.generate_comparison_report(comp)
+    assert "N/A" in md_comp
+
+    html_comp = HTMLReportGenerator.generate_comparison_report(comp)
+    assert "N/A" in html_comp
+
+    # Terminal report must execute without error
+    ComparisonReporter.print_comparison_report(comp)
+
+
+def test_regression_checker_corrupted_baseline_counts_fails_closed(in_memory_db) -> None:
+    """Baseline where total != successful + failed must fail with status 'invalid_baseline'."""
+    from datetime import datetime, timezone, timedelta
+    from harness.regression_check import RegressionChecker
+    from harness.storage.models import EvalRun, RunMetric
+
+    t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+    t1 = datetime.now(timezone.utc)
+
+    # Inconsistent baseline counts (10 + 5 != 25)
+    corrupted_baseline = EvalRun(
+        id="run_inconsistent_base",
+        timestamp=t0,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=10,
+        failed_queries=5,
+    )
+    corrupted_baseline.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.85))
+    in_memory_db.save_run(corrupted_baseline)
+
+    current_run = EvalRun(
+        id="run_valid_curr",
+        timestamp=t1,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    current_run.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.85))
+    in_memory_db.save_run(current_run)
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert res["status"] == "invalid_baseline"
+    assert any(r["metric"] == "baseline_query_count_consistency" for r in res["regressions"])
+
+
+def test_regression_checker_empty_db_fails_closed(in_memory_db) -> None:
+    """Regression check on empty database must fail closed with status 'no_runs_found'."""
+    from harness.regression_check import RegressionChecker
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res = checker.check(config_name="default", stage="all")
+
+    assert res["passed"] is False
+    assert res["status"] == "no_runs_found"
+    assert any(r["type"] == "no_runs_found" for r in res["regressions"])
+

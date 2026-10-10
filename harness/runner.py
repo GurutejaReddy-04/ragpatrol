@@ -96,6 +96,7 @@ class QuestionEvalSummary(BaseModel):
     status: str = "success"  # success | error
     error_message: Optional[str] = None
     passage_faithfulness_available: bool = True
+    faithfulness_evaluated: bool = False
 
 
 class StageRunResult(BaseModel):
@@ -236,11 +237,12 @@ class EvaluationRunner:
                     ground_truth_chunk_ids=gt_chunk_ids,
                 )
 
-                # 3. Faithfulness Scoring (evaluate only when genuine passage text is present)
+                # 3. Faithfulness Scoring (evaluate only when genuine passage text is present and stage warrants it)
                 has_passage_text = any(
                     bool(c.text and c.text.strip()) and not c.metadata.get("is_citation_metadata_only")
                     for c in rag_resp.retrieved_chunks
                 )
+                is_faith_evaluated = False
                 if stage in ("faithfulness", "latency", "all") and has_passage_text:
                     faith_res: FaithfulnessResult = self.faithfulness_scorer.score(
                         question=q_text,
@@ -248,6 +250,7 @@ class EvaluationRunner:
                         contexts=retrieved_texts,
                         dry_run=dry_run,
                     )
+                    is_faith_evaluated = True
                 else:
                     faith_res = FaithfulnessResult()
 
@@ -272,6 +275,7 @@ class EvaluationRunner:
                     faithfulness_latency_ms=faith_res.embedding_latency_ms + faith_res.judge_latency_ms,
                     status="success",
                     passage_faithfulness_available=has_passage_text,
+                    faithfulness_evaluated=is_faith_evaluated,
                 )
                 summaries.append(summary)
 
@@ -289,6 +293,7 @@ class EvaluationRunner:
                         status="error",
                         error_message=str(e),
                         passage_faithfulness_available=False,
+                        faithfulness_evaluated=False,
                     )
                 )
 
@@ -299,8 +304,8 @@ class EvaluationRunner:
         query_success_rate = round(n_success / total_q, 4) if total_q else 0.0
         query_failure_rate = round((total_q - n_success) / total_q, 4) if total_q else 0.0
 
-        # Aggregate faithfulness ONLY across queries with passage-level evaluation
-        faith_evaluated = [s for s in successful if s.passage_faithfulness_available]
+        # Aggregate faithfulness ONLY across queries for which passage-level evaluation was actually executed
+        faith_evaluated = [s for s in successful if getattr(s, "faithfulness_evaluated", False)]
         n_faith = len(faith_evaluated)
         has_passage_faithfulness = n_faith > 0
 
@@ -331,7 +336,7 @@ class EvaluationRunner:
         for cat in sorted(categories):
             cat_items = [s for s in successful if s.category == cat]
             cn = len(cat_items)
-            cat_faith = [s for s in cat_items if s.passage_faithfulness_available]
+            cat_faith = [s for s in cat_items if getattr(s, "faithfulness_evaluated", False)]
             cfn = len(cat_faith)
             cat_metrics[cat] = {
                 "count": cn,
@@ -346,6 +351,7 @@ class EvaluationRunner:
             }
 
         effective_run_id = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        has_any_passage_text = any(s.passage_faithfulness_available for s in successful) if successful else False
 
         run_res = StageRunResult(
             run_id=effective_run_id,
@@ -357,7 +363,7 @@ class EvaluationRunner:
             failed_queries=total_q - n_success,
             query_success_rate=query_success_rate,
             query_failure_rate=query_failure_rate,
-            passage_faithfulness_available=has_passage_faithfulness,
+            passage_faithfulness_available=has_any_passage_text,
             faithfulness_evaluated_queries=n_faith,
             mean_precision=round(mean_precision, 4),
             mean_recall=round(mean_recall, 4),
@@ -405,7 +411,7 @@ class EvaluationRunner:
             {"metric_name": "latency_p99", "value": run_res.latency_profile.p99_ms, "category": None},
             {"metric_name": "latency_mean", "value": run_res.latency_profile.mean_ms, "category": None},
         ]
-        if run_res.passage_faithfulness_available and run_res.faithfulness_evaluated_queries > 0:
+        if run_res.faithfulness_evaluated_queries > 0:
             metrics_data.extend([
                 {"metric_name": "faithfulness_avg", "value": run_res.mean_faithfulness, "category": None},
                 {"metric_name": "embedding_similarity_avg", "value": run_res.mean_embedding_similarity, "category": None},
@@ -424,7 +430,7 @@ class EvaluationRunner:
             metrics_data.append(
                 {"metric_name": "retrieval_f1", "value": vals["f1"], "category": cat}
             )
-            if run_res.passage_faithfulness_available and vals.get("faithfulness_count", 0) > 0:
+            if vals.get("faithfulness_count", 0) > 0:
                 metrics_data.append(
                     {"metric_name": "faithfulness_avg", "value": vals["faithfulness"], "category": cat}
                 )

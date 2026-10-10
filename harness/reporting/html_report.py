@@ -219,11 +219,19 @@ class HTMLReportGenerator:
         else:
             hallucination_rows = "<p style='color: #059669;'>No hallucinations flagged during this evaluation pass.</p>"
 
+        has_faith = (getattr(run, "faithfulness_evaluated_queries", 0) > 0) or (
+            getattr(run, "stage", "") in ("faithfulness", "latency", "all")
+            and getattr(run, "passage_faithfulness_available", True)
+            and getattr(run, "mean_faithfulness", 0.0) > 0.0
+        )
+
         # Trace rows
         trace_rows = ""
         for q in run.question_summaries:
             badge_class = "badge-red" if q.is_hallucination else "badge-green"
             badge_text = "YES" if q.is_hallucination else "NO"
+            q_faith_eval = getattr(q, "faithfulness_evaluated", has_faith)
+            q_faith_str = f"{q.faithfulness_score*100:.1f}%" if q_faith_eval else "N/A"
             trace_rows += f"""
             <tr>
                 <td><code>{html.escape(q.id)}</code></td>
@@ -231,7 +239,7 @@ class HTMLReportGenerator:
                 <td>{q.precision*100:.1f}%</td>
                 <td>{q.recall*100:.1f}%</td>
                 <td>{q.f1*100:.1f}%</td>
-                <td>{q.faithfulness_score*100:.1f}%</td>
+                <td>{q_faith_str}</td>
                 <td>{q.latency_ms:.1f} ms</td>
                 <td><span class="badge {badge_class}">{badge_text}</span></td>
             </tr>
@@ -242,6 +250,10 @@ class HTMLReportGenerator:
         for cat, vals in run.category_metrics.items():
             emb_val = vals.get("embedding_similarity", 0.0)
             judge_val = vals.get("llm_judge_score", 0.0)
+            cat_faith_eval = has_faith and (vals.get("faithfulness_count", 1) > 0)
+            cat_faith_str = f"{vals['faithfulness']*100:.1f}%" if cat_faith_eval else "N/A"
+            cat_judge_str = f"{judge_val:.1f}" if cat_faith_eval else "N/A"
+            cat_halluc_str = f"{vals['hallucination_rate']*100:.1f}%" if cat_faith_eval else "N/A"
             cat_rows += f"""
             <tr>
                 <td><strong>{html.escape(cat)}</strong></td>
@@ -249,10 +261,10 @@ class HTMLReportGenerator:
                 <td>{vals['precision']*100:.1f}%</td>
                 <td>{vals['recall']*100:.1f}%</td>
                 <td>{vals['f1']*100:.1f}%</td>
-                <td>{vals['faithfulness']*100:.1f}%</td>
+                <td>{cat_faith_str}</td>
                 <td>{emb_val:.2f}</td>
-                <td>{judge_val:.1f}</td>
-                <td>{vals['hallucination_rate']*100:.1f}%</td>
+                <td>{cat_judge_str}</td>
+                <td>{cat_halluc_str}</td>
             </tr>
             """
 
@@ -300,11 +312,11 @@ class HTMLReportGenerator:
             </div>
             <div class="kpi-card">
                 <div class="kpi-label">Judge Score <span class="badge badge-yellow" style="font-size: 10px;">Tier 3</span></div>
-                <div class="kpi-value">{run.mean_llm_judge_score:.1f}/5.0</div>
+                <div class="kpi-value">{f"{run.mean_llm_judge_score:.1f}/5.0" if has_faith else "N/A"}</div>
             </div>
             <div class="kpi-card">
                 <div class="kpi-label">Faithfulness <span class="badge badge-yellow" style="font-size: 10px;">Tier 3</span></div>
-                <div class="kpi-value">{run.mean_faithfulness*100:.1f}%</div>
+                <div class="kpi-value">{f"{run.mean_faithfulness*100:.1f}%" if has_faith else "N/A"}</div>
             </div>
         </div>
 
@@ -380,20 +392,32 @@ class HTMLReportGenerator:
         for row in comparison.get("metrics_comparison", []):
             unit = row["unit"]
             row_winner = row["winner"]
-            diff = row["val_a"] - row["val_b"]
+            is_numeric_a = isinstance(row["val_a"], (int, float))
+            is_numeric_b = isinstance(row["val_b"], (int, float))
 
-            if unit == "%":
-                str_a = f"{row['val_a']*100:.1f}%"
-                str_b = f"{row['val_b']*100:.1f}%"
-                diff_str = f"{diff*100:+.1f}%"
+            if is_numeric_a and is_numeric_b:
+                diff = row["val_a"] - row["val_b"]
+                if unit == "%":
+                    str_a = f"{row['val_a']*100:.1f}%"
+                    str_b = f"{row['val_b']*100:.1f}%"
+                    diff_str = f"{diff*100:+.1f}%"
+                else:
+                    str_a = f"{row['val_a']:.1f} ms"
+                    str_b = f"{row['val_b']:.1f} ms"
+                    diff_str = f"{diff:+.1f} ms"
             else:
-                str_a = f"{row['val_a']:.1f} ms"
-                str_b = f"{row['val_b']:.1f} ms"
-                diff_str = f"{diff:+.1f} ms"
+                str_a = f"{row['val_a']*100:.1f}%" if is_numeric_a and unit == "%" else f"{row['val_a']:.1f} ms" if is_numeric_a else str(row["val_a"])
+                str_b = f"{row['val_b']*100:.1f}%" if is_numeric_b and unit == "%" else f"{row['val_b']:.1f} ms" if is_numeric_b else str(row["val_b"])
+                diff_str = "N/A"
 
             pill_a = f"<span class='winner-pill'>{str_a}</span>" if row_winner == cfg_a else str_a
             pill_b = f"<span class='winner-pill'>{str_b}</span>" if row_winner == cfg_b else str_b
-            pill_winner = f"<span class='badge badge-green'>{html.escape(row_winner)}</span>" if row_winner != "Tie" else "<span class='badge badge-gray'>Tie</span>"
+            if row_winner == "Tie":
+                pill_winner = "<span class='badge badge-gray'>Tie</span>"
+            elif row_winner == "N/A":
+                pill_winner = "<span class='badge badge-gray'>N/A</span>"
+            else:
+                pill_winner = f"<span class='badge badge-green'>{html.escape(row_winner)}</span>"
 
             metric_rows += f"""
             <tr>
