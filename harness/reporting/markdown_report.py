@@ -61,12 +61,28 @@ class MarkdownReportGenerator:
             f"| **Retrieval Recall** | {run.mean_recall * 100:.1f}% | >= 70.0% | {'✅ Pass' if run.mean_recall >= 0.70 else '⚠️ Review'} |",
             f"| **Retrieval F1 Score** | {run.mean_f1 * 100:.1f}% | >= 70.0% | {'✅ Pass' if run.mean_f1 >= 0.70 else '⚠️ Review'} |",
             "",
+        ]
+
+        has_faith = (getattr(run, "faithfulness_evaluated_queries", 0) > 0) or (
+            getattr(run, "stage", "") in ("faithfulness", "latency", "all")
+            and getattr(run, "passage_faithfulness_available", True)
+            and getattr(run, "mean_faithfulness", 0.0) > 0.0
+        )
+        faith_eval_count = getattr(run, "faithfulness_evaluated_queries", 0)
+
+        emb_sim_line = (
+            f"| **Mean Embedding Similarity** | {run.mean_embedding_similarity:.2f} | >= 0.60 | {'✅ Pass' if run.mean_embedding_similarity >= 0.60 else '⚠️ Review'} |"
+            if has_faith
+            else "| **Mean Embedding Similarity** | N/A (Not evaluated) | >= 0.60 | ℹ️ N/A |"
+        )
+
+        lines.extend([
             "### Tier 2: Continuous Semantic Representation Signals (Local Embedding Proxy)",
             "> *Local continuous representation similarity using `sentence-transformers/all-MiniLM-L6-v2`.*",
             "",
             "| Metric | Result | Target Baseline | Status |",
             "| :--- | :---: | :---: | :---: |",
-            f"| **Mean Embedding Similarity** | {run.mean_embedding_similarity:.2f} | >= 0.60 | {'✅ Pass' if run.mean_embedding_similarity >= 0.60 else '⚠️ Review'} |",
+            emb_sim_line,
             "",
             "### Tier 3: Model-Based Judge Signals (Stochastic LLM-as-a-Judge)",
             "> [!NOTE]",
@@ -74,10 +90,7 @@ class MarkdownReportGenerator:
             "",
             "| Metric | Result | Benchmark Target | Status |",
             "| :--- | :---: | :---: | :---: |",
-        ]
-
-        has_faith = getattr(run, "passage_faithfulness_available", True) and (getattr(run, "faithfulness_evaluated_queries", 0) > 0 or run.mean_faithfulness > 0.0)
-        faith_eval_count = getattr(run, "faithfulness_evaluated_queries", 0)
+        ])
 
         if has_faith:
             if 0 < faith_eval_count < run.successful_queries:
@@ -94,9 +107,9 @@ class MarkdownReportGenerator:
             ])
         else:
             lines.extend([
-                "| **Mean LLM Judge Score** | N/A (Citation metadata only) | >= 3.50 / 5.0 | ℹ️ N/A |",
-                "| **Faithfulness Groundedness** | N/A (Citation metadata only) | >= 75.0% | ℹ️ N/A |",
-                "| **Hallucination Rate** | N/A (Citation metadata only) | < 10.0% | ℹ️ N/A |",
+                "| **Mean LLM Judge Score** | N/A (Not evaluated) | >= 3.50 / 5.0 | ℹ️ N/A |",
+                "| **Faithfulness Groundedness** | N/A (Not evaluated) | >= 75.0% | ℹ️ N/A |",
+                "| **Hallucination Rate** | N/A (Not evaluated) | < 10.0% | ℹ️ N/A |",
             ])
         lines.extend([
             "",
@@ -137,11 +150,12 @@ class MarkdownReportGenerator:
             judge_val = vals.get("llm_judge_score", 0.0)
             cat_faith_eval = has_faith and (vals.get("faithfulness_count", 1) > 0)
             cat_faith_str = f"{vals['faithfulness']*100:.1f}%" if cat_faith_eval else "N/A"
+            cat_emb_str = f"{emb_val:.2f}" if cat_faith_eval else "N/A"
             cat_judge_str = f"{judge_val:.1f}" if cat_faith_eval else "N/A"
             cat_halluc_str = f"{vals['hallucination_rate']*100:.1f}%" if cat_faith_eval else "N/A"
             lines.append(
-                f"| `{cat}` | {vals['count']} | {vals['precision']*100:.1f}% | {vals['recall']*100:.1f}% | "
-                f"{vals['f1']*100:.1f}% | {cat_faith_str} | {emb_val:.2f} | {cat_judge_str} | {cat_halluc_str} |"
+                f"| `{cat}` | {int(vals['count'])} | {vals['precision']*100:.1f}% | {vals['recall']*100:.1f}% | "
+                f"{vals['f1']*100:.1f}% | {cat_faith_str} | {cat_emb_str} | {cat_judge_str} | {cat_halluc_str} |"
             )
         lines.append("")
 
@@ -151,7 +165,10 @@ class MarkdownReportGenerator:
             "## Flagged Hallucinations & Low Faithfulness Anomalies",
             "",
         ])
-        if flagged:
+        if not has_faith:
+            lines.append("*Not evaluated for this evaluation pass (faithfulness scoring was not executed).*")
+            lines.append("")
+        elif flagged:
             for f in flagged:
                 lines.append(f"### ⚠️ Question `{f.id}` (`{f.category}`)")
                 lines.append(f"**Query:** {f.question}")
@@ -178,8 +195,8 @@ class MarkdownReportGenerator:
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
         ])
         for q in run.question_summaries:
-            flag_icon = "⚠️ YES" if q.is_hallucination else "NO"
-            q_faith_eval = getattr(q, "faithfulness_evaluated", has_faith)
+            q_faith_eval = getattr(q, "faithfulness_evaluated", False) if hasattr(q, "faithfulness_evaluated") else has_faith
+            flag_icon = ("⚠️ YES" if q.is_hallucination else "NO") if q_faith_eval else "N/A"
             q_faith_str = f"{q.faithfulness_score:.2f}" if q_faith_eval else "N/A"
             lines.append(
                 f"| `{q.id}` | `{q.category}` | {q.precision:.2f} | {q.recall:.2f} | {q.f1:.2f} | "

@@ -814,3 +814,196 @@ def test_regression_checker_empty_db_fails_closed(in_memory_db) -> None:
     assert res["status"] == "no_runs_found"
     assert any(r["type"] == "no_runs_found" for r in res["regressions"])
 
+
+def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
+    """Retrieval-only run renders 'Not evaluated' for hallucinations, N/A for embedding similarity and flagged column."""
+    from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+
+    retrieval_run = StageRunResult(
+        config_name="retrieval_config",
+        cache_state="warm",
+        stage="retrieval",
+        total_queries=2,
+        successful_queries=2,
+        failed_queries=0,
+        passage_faithfulness_available=True,  # target returned text, but scorer was skipped for stage=retrieval
+        faithfulness_evaluated_queries=0,
+        mean_precision=0.85,
+        mean_recall=0.80,
+        mean_f1=0.824,
+        mean_faithfulness=0.0,
+        mean_embedding_similarity=0.0,
+        mean_llm_judge_score=0.0,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(
+            p50_ms=45.0, p95_ms=85.0, p99_ms=95.0, mean_ms=50.0, std_ms=12.0
+        ),
+        category_metrics={
+            "general": {
+                "count": 2,
+                "precision": 0.85,
+                "recall": 0.80,
+                "f1": 0.824,
+                "faithfulness": 0.0,
+                "embedding_similarity": 0.0,
+                "llm_judge_score": 0.0,
+                "hallucination_rate": 0.0,
+                "faithfulness_count": 0,
+            }
+        },
+        question_summaries=[
+            QuestionEvalSummary(
+                id="q01",
+                category="general",
+                question="What is asyncio?",
+                precision=1.0,
+                recall=1.0,
+                f1=1.0,
+                faithfulness_score=0.0,
+                embedding_similarity=0.0,
+                llm_judge_score=0.0,
+                is_hallucination=False,  # default False
+                passage_faithfulness_available=True,
+                faithfulness_evaluated=False,
+            ),
+            QuestionEvalSummary(
+                id="q02",
+                category="general",
+                question="What is threading?",
+                precision=0.70,
+                recall=0.60,
+                f1=0.648,
+                faithfulness_score=0.0,
+                embedding_similarity=0.0,
+                llm_judge_score=0.0,
+                is_hallucination=False,  # default False
+                passage_faithfulness_available=True,
+                faithfulness_evaluated=False,
+            ),
+        ],
+    )
+
+    # 1. HTML Report checks
+    html_report = HTMLReportGenerator.generate_run_report(retrieval_run)
+    # Must NOT claim no hallucinations were detected
+    assert "No hallucinations flagged during this evaluation pass" not in html_report
+    # Must state not evaluated
+    assert "Not evaluated" in html_report
+    assert "Flagged Hallucinations & Low Faithfulness (Not evaluated)" in html_report
+    # Embedding similarity KPI card and category column must be N/A
+    assert '<div class="kpi-label">Embedding Sim <span class="badge badge-blue" style="font-size: 10px;">Tier 2</span></div>\n                <div class="kpi-value">N/A</div>' in html_report
+    # Flagged? column must show N/A badge, not NO
+    assert '<span class="badge badge-gray">N/A</span>' in html_report
+
+    # 2. Markdown Report checks
+    md_report = MarkdownReportGenerator.generate_run_report(retrieval_run)
+    assert "*No hallucinations detected in this evaluation pass.*" not in md_report
+    assert "*Not evaluated for this evaluation pass (faithfulness scoring was not executed).*" in md_report
+    assert "| **Mean Embedding Similarity** | N/A (Not evaluated) | >= 0.60 | ℹ️ N/A |" in md_report
+    # Category table must render N/A for Emb Sim and Faithfulness
+    assert "| `general` | 2 | 85.0% | 80.0% | 82.4% | N/A | N/A | N/A | N/A |" in md_report
+    # Question trace must render N/A for Flagged? column
+    assert "| `q01` | `general` | 1.00 | 1.00 | 1.00 | N/A | 0.0 ms | N/A |" in md_report
+
+
+def test_regression_checker_missing_coverage_fails_closed_when_min_coverage_enabled(in_memory_db) -> None:
+    """Missing faithfulness_coverage metric must fail closed when minimum-coverage gate is enabled."""
+    from datetime import datetime, timezone
+    from harness.regression_check import RegressionChecker
+    from harness.storage.models import EvalRun, RunMetric
+
+    now = datetime.now(timezone.utc)
+    # Run evaluated without faithfulness_coverage metric (e.g. text-less adapter or legacy run)
+    run_no_coverage = EvalRun(
+        id="run_no_cov_01",
+        timestamp=now,
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    run_no_coverage.metrics.extend([
+        RunMetric(metric_name="retrieval_precision", value=0.85),
+        RunMetric(metric_name="latency_p95", value=150.0),
+    ])
+    in_memory_db.save_run(run_no_coverage)
+
+    # 1. When min_faithfulness_coverage is explicitly requested (enabled), missing metric MUST fail closed
+    checker_strict = RegressionChecker(
+        db_manager=in_memory_db,
+        thresholds={"min_faithfulness_coverage": 0.50},
+    )
+    res_strict = checker_strict.check(config_name="default", stage="all")
+
+    assert res_strict["passed"] is False
+    assert any(
+        r["metric"] == "faithfulness_coverage" and r["type"] == "missing_required_metric"
+        for r in res_strict["regressions"]
+    )
+
+    # 2. When min_faithfulness_coverage is omitted (default for text-less adapters), run passes gracefully
+    checker_exempt = RegressionChecker(db_manager=in_memory_db)
+    res_exempt = checker_exempt.check(config_name="default", stage="all")
+    assert res_exempt["passed"] is True
+
+
+def test_runner_stage_all_zero_evaluated_persists_zero_coverage(mock_runner: EvaluationRunner) -> None:
+    """Stage 'all' with 0 queries evaluated for passage text must record faithfulness_coverage: 0.0."""
+    from harness.clients.contracts import RAGResponse, RetrievedChunk
+    from harness.regression_check import RegressionChecker
+
+    questions = [
+        {"id": "q1", "question": "What is Python?", "ground_truth_chunk_ids": ["c1"]}
+    ]
+
+    # Target returns chunk with empty text (citation metadata only)
+    mock_runner.client.query = MagicMock(return_value=RAGResponse(
+        answer="Python is interpreted.",
+        retrieved_chunks=[
+            RetrievedChunk(
+                chunk_id="c1",
+                source_doc="python.pdf",
+                text="",
+                score=0.9,
+                metadata={"is_citation_metadata_only": True},
+            )
+        ],
+        latency_ms=10.0,
+    ))
+
+    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, patch.object(mock_runner, "faithfulness_scorer"):
+        mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
+        res = mock_runner.execute_pass(
+            questions=questions,
+            stage="all",
+            cache_state="warm",
+            config_name="citation_only_stage_all",
+            dry_run=True,
+            strict_persistence=True,
+        )
+
+    assert res.faithfulness_evaluated_queries == 0
+    # Must be recorded in database as 0.0, NOT missing
+    saved_run = mock_runner.db.get_run_by_id(res.run_id)
+    assert saved_run is not None
+    cov_metric = next((m for m in saved_run.metrics if m.metric_name == "faithfulness_coverage"), None)
+    assert cov_metric is not None
+    assert cov_metric.value == 0.0
+
+    # Minimum coverage gate on this run must fail closed as insufficient_coverage
+    checker = RegressionChecker(
+        db_manager=mock_runner.db,
+        thresholds={"min_faithfulness_coverage": 0.50},
+    )
+    gate_res = checker.check(config_name="citation_only_stage_all", stage="all")
+    assert gate_res["passed"] is False
+    assert any(
+        r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage"
+        for r in gate_res["regressions"]
+    )
+
+

@@ -411,13 +411,18 @@ class EvaluationRunner:
             {"metric_name": "latency_p99", "value": run_res.latency_profile.p99_ms, "category": None},
             {"metric_name": "latency_mean", "value": run_res.latency_profile.mean_ms, "category": None},
         ]
+
+        # Persist faithfulness coverage whenever the stage includes faithfulness evaluation (faithfulness, all)
+        if run_res.stage in ("faithfulness", "all"):
+            cov_val = round(run_res.faithfulness_evaluated_queries / run_res.successful_queries, 4) if run_res.successful_queries else 0.0
+            metrics_data.append({"metric_name": "faithfulness_coverage", "value": cov_val, "category": None})
+
         if run_res.faithfulness_evaluated_queries > 0:
             metrics_data.extend([
                 {"metric_name": "faithfulness_avg", "value": run_res.mean_faithfulness, "category": None},
                 {"metric_name": "embedding_similarity_avg", "value": run_res.mean_embedding_similarity, "category": None},
                 {"metric_name": "llm_judge_score_avg", "value": run_res.mean_llm_judge_score, "category": None},
                 {"metric_name": "hallucination_rate", "value": run_res.hallucination_rate, "category": None},
-                {"metric_name": "faithfulness_coverage", "value": round(run_res.faithfulness_evaluated_queries / run_res.successful_queries, 4) if run_res.successful_queries else 0.0, "category": None},
             ])
 
         for cat, vals in run_res.category_metrics.items():

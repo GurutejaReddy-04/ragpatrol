@@ -27,7 +27,7 @@ DEFAULT_THRESHOLDS = {
     "retrieval_f1_drop": 0.05,
     "faithfulness_avg_drop": 0.10,
     "faithfulness_coverage_drop": 0.10,  # 10% maximum drop in evaluated coverage
-    "min_faithfulness_coverage": 0.50,   # At least 50% coverage required when passage faithfulness is monitored
+    "min_faithfulness_coverage": None,   # Opt-in threshold: enabled via --min-faithfulness-coverage or explicit config
     "latency_p95_increase": 0.20,  # 20% relative increase
     "query_success_rate_drop": 0.05,
     "max_failure_rate": 0.05,  # 5% maximum allowed query failure rate
@@ -197,18 +197,67 @@ class RegressionChecker:
                     })
 
         # Minimum Faithfulness Coverage Validation
-        if "faithfulness_coverage" in current_metrics:
-            min_cov = float(self.thresholds.get("min_faithfulness_coverage", 0.50))
-            if current_metrics["faithfulness_coverage"] < min_cov:
+        explicit_min_cov = self.thresholds.get("min_faithfulness_coverage")
+        if explicit_min_cov is not None:
+            # Caller explicitly enabled minimum coverage gating via CLI or thresholds
+            min_cov_val = float(explicit_min_cov)
+            if "faithfulness_coverage" not in current_metrics:
+                regressions.append({
+                    "metric": "faithfulness_coverage",
+                    "type": "missing_required_metric",
+                    "current": None,
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": min_cov_val,
+                    "message": (
+                        f"Minimum faithfulness coverage requirement of {min_cov_val*100:.1f}% is active, "
+                        f"but 'faithfulness_coverage' metric is missing from the evaluation run."
+                    ),
+                })
+            elif current_metrics["faithfulness_coverage"] < min_cov_val:
                 regressions.append({
                     "metric": "faithfulness_coverage",
                     "type": "insufficient_coverage",
                     "current": current_metrics["faithfulness_coverage"],
                     "previous": None,
                     "delta": 0.0,
-                    "threshold": min_cov,
-                    "message": f"Faithfulness evaluation coverage {current_metrics['faithfulness_coverage']*100:.1f}% is below required minimum threshold of {min_cov*100:.1f}%.",
+                    "threshold": min_cov_val,
+                    "message": (
+                        f"Faithfulness evaluation coverage {current_metrics['faithfulness_coverage']*100:.1f}% "
+                        f"is below required minimum threshold of {min_cov_val*100:.1f}%."
+                    ),
                 })
+        elif "faithfulness_coverage" in current_metrics:
+            # Run contains faithfulness coverage metric: enforce standard 50% minimum threshold
+            default_min_cov = 0.50
+            if current_metrics["faithfulness_coverage"] < default_min_cov:
+                regressions.append({
+                    "metric": "faithfulness_coverage",
+                    "type": "insufficient_coverage",
+                    "current": current_metrics["faithfulness_coverage"],
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": default_min_cov,
+                    "message": (
+                        f"Faithfulness evaluation coverage {current_metrics['faithfulness_coverage']*100:.1f}% "
+                        f"is below required minimum threshold of {default_min_cov*100:.1f}%."
+                    ),
+                })
+        elif stage == "faithfulness":
+            # Stage specifically targets faithfulness; missing coverage metric fails closed
+            default_min_cov = 0.50
+            regressions.append({
+                "metric": "faithfulness_coverage",
+                "type": "missing_required_metric",
+                "current": None,
+                "previous": None,
+                "delta": 0.0,
+                "threshold": default_min_cov,
+                "message": (
+                    f"Stage 'faithfulness' requires minimum coverage of {default_min_cov*100:.1f}%, "
+                    f"but 'faithfulness_coverage' metric is missing from the evaluation run."
+                ),
+            })
 
         if len(history) < 2:
             if regressions:
@@ -547,7 +596,11 @@ def main() -> None:
         "--min-faithfulness-coverage",
         type=float,
         default=None,
-        help="Minimum required ratio of queries evaluated for passage faithfulness (0.0 to 1.0).",
+        help=(
+            "Minimum required ratio of queries evaluated for passage faithfulness (0.0 to 1.0). "
+            "When specified, evaluation runs missing 'faithfulness_coverage' or falling below this threshold fail closed. "
+            "Adapters lacking passage text (e.g. citation-only mode) do not evaluate passage text and are exempt by omitting this flag."
+        ),
     )
     args = parser.parse_args()
 

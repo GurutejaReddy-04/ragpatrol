@@ -200,10 +200,20 @@ class HTMLReportGenerator:
         timestamp_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         commit_str = git_commit_sha[:8] if git_commit_sha else "N/A"
 
+        has_faith = (getattr(run, "faithfulness_evaluated_queries", 0) > 0) or (
+            getattr(run, "stage", "") in ("faithfulness", "latency", "all")
+            and getattr(run, "passage_faithfulness_available", True)
+            and getattr(run, "mean_faithfulness", 0.0) > 0.0
+        )
+
         # Flagged hallucinations markup
         flagged = [s for s in run.question_summaries if s.is_hallucination]
-        hallucination_rows = ""
-        if flagged:
+        if not has_faith:
+            hallucination_title = "Flagged Hallucinations & Low Faithfulness (Not evaluated)"
+            hallucination_rows = "<p style='color: #64748b;'>Not evaluated for this evaluation pass (faithfulness scoring was not executed).</p>"
+        elif flagged:
+            hallucination_title = f"Flagged Hallucinations & Low Faithfulness ({len(flagged)})"
+            hallucination_rows = ""
             for f in flagged:
                 hallucination_rows += f"""
                 <div style="border-left: 3px solid #f59e0b; padding-left: 12px; margin-bottom: 16px;">
@@ -217,21 +227,22 @@ class HTMLReportGenerator:
                 </div>
                 """
         else:
+            hallucination_title = "Flagged Hallucinations & Low Faithfulness (0)"
             hallucination_rows = "<p style='color: #059669;'>No hallucinations flagged during this evaluation pass.</p>"
-
-        has_faith = (getattr(run, "faithfulness_evaluated_queries", 0) > 0) or (
-            getattr(run, "stage", "") in ("faithfulness", "latency", "all")
-            and getattr(run, "passage_faithfulness_available", True)
-            and getattr(run, "mean_faithfulness", 0.0) > 0.0
-        )
 
         # Trace rows
         trace_rows = ""
         for q in run.question_summaries:
-            badge_class = "badge-red" if q.is_hallucination else "badge-green"
-            badge_text = "YES" if q.is_hallucination else "NO"
-            q_faith_eval = getattr(q, "faithfulness_evaluated", has_faith)
-            q_faith_str = f"{q.faithfulness_score*100:.1f}%" if q_faith_eval else "N/A"
+            q_faith_eval = getattr(q, "faithfulness_evaluated", False) if hasattr(q, "faithfulness_evaluated") else has_faith
+            if q_faith_eval:
+                badge_class = "badge-red" if q.is_hallucination else "badge-green"
+                badge_text = "YES" if q.is_hallucination else "NO"
+                q_faith_str = f"{q.faithfulness_score*100:.1f}%"
+            else:
+                badge_class = "badge-gray"
+                badge_text = "N/A"
+                q_faith_str = "N/A"
+
             trace_rows += f"""
             <tr>
                 <td><code>{html.escape(q.id)}</code></td>
@@ -252,17 +263,18 @@ class HTMLReportGenerator:
             judge_val = vals.get("llm_judge_score", 0.0)
             cat_faith_eval = has_faith and (vals.get("faithfulness_count", 1) > 0)
             cat_faith_str = f"{vals['faithfulness']*100:.1f}%" if cat_faith_eval else "N/A"
+            cat_emb_str = f"{emb_val:.2f}" if cat_faith_eval else "N/A"
             cat_judge_str = f"{judge_val:.1f}" if cat_faith_eval else "N/A"
             cat_halluc_str = f"{vals['hallucination_rate']*100:.1f}%" if cat_faith_eval else "N/A"
             cat_rows += f"""
             <tr>
                 <td><strong>{html.escape(cat)}</strong></td>
-                <td>{vals['count']}</td>
+                <td>{int(vals['count'])}</td>
                 <td>{vals['precision']*100:.1f}%</td>
                 <td>{vals['recall']*100:.1f}%</td>
                 <td>{vals['f1']*100:.1f}%</td>
                 <td>{cat_faith_str}</td>
-                <td>{emb_val:.2f}</td>
+                <td>{cat_emb_str}</td>
                 <td>{cat_judge_str}</td>
                 <td>{cat_halluc_str}</td>
             </tr>
@@ -308,7 +320,7 @@ class HTMLReportGenerator:
             </div>
             <div class="kpi-card">
                 <div class="kpi-label">Embedding Sim <span class="badge badge-blue" style="font-size: 10px;">Tier 2</span></div>
-                <div class="kpi-value">{run.mean_embedding_similarity:.2f}</div>
+                <div class="kpi-value">{f"{run.mean_embedding_similarity:.2f}" if has_faith else "N/A"}</div>
             </div>
             <div class="kpi-card">
                 <div class="kpi-label">Judge Score <span class="badge badge-yellow" style="font-size: 10px;">Tier 3</span></div>
@@ -333,7 +345,7 @@ class HTMLReportGenerator:
         </div>
 
         <div class="card">
-            <h2 class="card-title">Flagged Hallucinations & Low Faithfulness ({len(flagged)})</h2>
+            <h2 class="card-title">{hallucination_title}</h2>
             {hallucination_rows}
         </div>
 
