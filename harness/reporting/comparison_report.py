@@ -95,12 +95,12 @@ class ComparisonReporter:
             # Check if faithfulness was evaluated for both configurations
             if attr == "mean_faithfulness":
                 faith_a_eval = (getattr(result_a, "faithfulness_evaluated_queries", 0) > 0) or (
-                    getattr(result_a, "stage", "") in ("faithfulness", "latency", "all")
+                    getattr(result_a, "stage", "") in ("faithfulness", "all")
                     and getattr(result_a, "passage_faithfulness_available", True)
                     and getattr(result_a, "mean_faithfulness", 0.0) > 0.0
                 )
                 faith_b_eval = (getattr(result_b, "faithfulness_evaluated_queries", 0) > 0) or (
-                    getattr(result_b, "stage", "") in ("faithfulness", "latency", "all")
+                    getattr(result_b, "stage", "") in ("faithfulness", "all")
                     and getattr(result_b, "passage_faithfulness_available", True)
                     and getattr(result_b, "mean_faithfulness", 0.0) > 0.0
                 )

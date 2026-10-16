@@ -243,7 +243,7 @@ class EvaluationRunner:
                     for c in rag_resp.retrieved_chunks
                 )
                 is_faith_evaluated = False
-                if stage in ("faithfulness", "latency", "all") and has_passage_text:
+                if stage in ("faithfulness", "all") and has_passage_text:
                     faith_res: FaithfulnessResult = self.faithfulness_scorer.score(
                         question=q_text,
                         answer=rag_resp.answer,

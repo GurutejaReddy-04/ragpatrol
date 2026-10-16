@@ -673,7 +673,10 @@ def test_regression_checker_min_faithfulness_coverage_gate(in_memory_db) -> None
     ])
     in_memory_db.save_run(current_run)
 
-    checker = RegressionChecker(db_manager=in_memory_db)
+    checker = RegressionChecker(
+        db_manager=in_memory_db,
+        thresholds={"min_faithfulness_coverage": 0.50},
+    )
     res = checker.check(config_name="default", stage="all")
 
     assert res["passed"] is False
@@ -1005,5 +1008,117 @@ def test_runner_stage_all_zero_evaluated_persists_zero_coverage(mock_runner: Eva
         r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage"
         for r in gate_res["regressions"]
     )
+
+
+def test_textless_adapter_stage_all_exempt_from_coverage_unless_opted_in(in_memory_db) -> None:
+    """Text-less adapters running stage='all' must be exempt from coverage floor unless opted-in."""
+    from datetime import datetime, timezone
+    from harness.regression_check import RegressionChecker
+    from harness.storage.models import EvalRun, RunMetric
+
+    now = datetime.now(timezone.utc)
+    # A text-less adapter evaluated with stage='all': runner records faithfulness_coverage = 0.0
+    run_all = EvalRun(
+        id="run_textless_all_01",
+        timestamp=now,
+        config_name="citebase",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
+    )
+    run_all.metrics.extend([
+        RunMetric(metric_name="retrieval_precision", value=0.88),
+        RunMetric(metric_name="retrieval_recall", value=0.82),
+        RunMetric(metric_name="retrieval_f1", value=0.85),
+        RunMetric(metric_name="latency_p95", value=140.0),
+        RunMetric(metric_name="faithfulness_coverage", value=0.0),
+    ])
+    in_memory_db.save_run(run_all)
+
+    # 1. Default checker (min_faithfulness_coverage=None): exempt and passes baseline!
+    checker_default = RegressionChecker(db_manager=in_memory_db)
+    res_default = checker_default.check(config_name="citebase", stage="all")
+    assert res_default["passed"] is True
+    assert res_default["status"] == "no_prior_run"
+
+    # 2. Explicit opt-in via thresholds: fails closed
+    checker_opt_in = RegressionChecker(
+        db_manager=in_memory_db,
+        thresholds={"min_faithfulness_coverage": 0.50},
+    )
+    res_opt_in = checker_opt_in.check(config_name="citebase", stage="all")
+    assert res_opt_in["passed"] is False
+    assert any(
+        r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage"
+        for r in res_opt_in["regressions"]
+    )
+
+
+def test_runner_stage_latency_does_not_evaluate_faithfulness(mock_runner: EvaluationRunner) -> None:
+    """Stage 'latency' must strictly measure timings without evaluating faithfulness."""
+    from harness.clients.contracts import RAGResponse, RetrievedChunk
+    from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+
+    questions = [
+        {"id": "q1", "question": "What is Python?", "ground_truth_chunk_ids": ["c1"]},
+        {"id": "q2", "question": "What is asyncio?", "ground_truth_chunk_ids": ["c2"]},
+    ]
+
+    mock_runner.client.query = MagicMock(return_value=RAGResponse(
+        answer="Python asyncio provides event loop cooperative multitasking.",
+        retrieved_chunks=[
+            RetrievedChunk(
+                chunk_id="c1",
+                source_doc="doc.pdf",
+                text="Cooperative multitasking is achieved via event loops.",
+                score=0.95,
+            )
+        ],
+        latency_ms=42.0,
+    ))
+
+    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, \
+         patch.object(mock_runner, "faithfulness_scorer") as mock_faith:
+        mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
+
+        res = mock_runner.execute_pass(
+            questions=questions,
+            stage="latency",
+            cache_state="warm",
+            config_name="perf_test",
+            dry_run=True,
+            strict_persistence=True,
+        )
+
+        # Scorer must not be called during stage="latency"
+        assert mock_faith.score.call_count == 0
+
+    assert res.stage == "latency"
+    assert res.faithfulness_evaluated_queries == 0
+    assert res.mean_faithfulness == 0.0
+    assert res.mean_embedding_similarity == 0.0
+    assert res.mean_llm_judge_score == 0.0
+    assert all(not q.faithfulness_evaluated for q in res.question_summaries)
+
+    # Database metrics must NOT include faithfulness_avg or faithfulness_coverage
+    saved_run = mock_runner.db.get_run_by_id(res.run_id)
+    assert saved_run is not None
+    saved_metric_names = [m.metric_name for m in saved_run.metrics]
+    assert "faithfulness_avg" not in saved_metric_names
+    assert "faithfulness_coverage" not in saved_metric_names
+    assert "latency_p95" in saved_metric_names
+
+    # Reports must show N/A and not claim no hallucinations detected
+    html = HTMLReportGenerator.generate_run_report(res)
+    assert "Flagged Hallucinations & Low Faithfulness (Not evaluated)" in html
+    assert "No hallucinations flagged during this evaluation pass" not in html
+
+    md = MarkdownReportGenerator.generate_run_report(res)
+    assert "*Not evaluated for this evaluation pass (faithfulness scoring was not executed).*" in md
+    assert "*No hallucinations detected in this evaluation pass.*" not in md
+
 
 

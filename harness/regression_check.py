@@ -227,10 +227,23 @@ class RegressionChecker:
                         f"is below required minimum threshold of {min_cov_val*100:.1f}%."
                     ),
                 })
-        elif "faithfulness_coverage" in current_metrics:
-            # Run contains faithfulness coverage metric: enforce standard 50% minimum threshold
+        elif stage == "faithfulness":
+            # Stage specifically targets faithfulness; missing or sub-50% coverage fails closed
             default_min_cov = 0.50
-            if current_metrics["faithfulness_coverage"] < default_min_cov:
+            if "faithfulness_coverage" not in current_metrics:
+                regressions.append({
+                    "metric": "faithfulness_coverage",
+                    "type": "missing_required_metric",
+                    "current": None,
+                    "previous": None,
+                    "delta": 0.0,
+                    "threshold": default_min_cov,
+                    "message": (
+                        f"Stage 'faithfulness' requires minimum coverage of {default_min_cov*100:.1f}%, "
+                        f"but 'faithfulness_coverage' metric is missing from the evaluation run."
+                    ),
+                })
+            elif current_metrics["faithfulness_coverage"] < default_min_cov:
                 regressions.append({
                     "metric": "faithfulness_coverage",
                     "type": "insufficient_coverage",
@@ -239,25 +252,10 @@ class RegressionChecker:
                     "delta": 0.0,
                     "threshold": default_min_cov,
                     "message": (
-                        f"Faithfulness evaluation coverage {current_metrics['faithfulness_coverage']*100:.1f}% "
-                        f"is below required minimum threshold of {default_min_cov*100:.1f}%."
+                        f"Stage 'faithfulness' requires minimum coverage of {default_min_cov*100:.1f}%, "
+                        f"but evaluated coverage {current_metrics['faithfulness_coverage']*100:.1f}% is below threshold."
                     ),
                 })
-        elif stage == "faithfulness":
-            # Stage specifically targets faithfulness; missing coverage metric fails closed
-            default_min_cov = 0.50
-            regressions.append({
-                "metric": "faithfulness_coverage",
-                "type": "missing_required_metric",
-                "current": None,
-                "previous": None,
-                "delta": 0.0,
-                "threshold": default_min_cov,
-                "message": (
-                    f"Stage 'faithfulness' requires minimum coverage of {default_min_cov*100:.1f}%, "
-                    f"but 'faithfulness_coverage' metric is missing from the evaluation run."
-                ),
-            })
 
         if len(history) < 2:
             if regressions:

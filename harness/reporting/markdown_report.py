@@ -64,7 +64,7 @@ class MarkdownReportGenerator:
         ]
 
         has_faith = (getattr(run, "faithfulness_evaluated_queries", 0) > 0) or (
-            getattr(run, "stage", "") in ("faithfulness", "latency", "all")
+            getattr(run, "stage", "") in ("faithfulness", "all")
             and getattr(run, "passage_faithfulness_available", True)
             and getattr(run, "mean_faithfulness", 0.0) > 0.0
         )
