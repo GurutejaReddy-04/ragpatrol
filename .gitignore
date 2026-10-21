@@ -6,12 +6,15 @@ __pycache__/
 # Pytest & Coverage
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 .mypy_cache/
 .ruff_cache/
 
 # Databases & Runtime Data
 *.db
+*.db-wal
+*.db-shm
 !fixtures/reference_eval_runs.db
 *.sqlite
 *.sqlite3
@@ -19,11 +22,13 @@ htmlcov/
 # Generated Evaluation Reports & Artifacts
 reports/*
 !reports/.gitkeep
+latest_eval_run_id.txt
 
 # Environment
 .env
 .env.*
-.venv
+.venv/
+uv.lock
 env/
 venv/
 ENV/

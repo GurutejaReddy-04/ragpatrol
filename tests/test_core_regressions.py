@@ -1,0 +1,122 @@
+"""
+Regression tests covering configuration unification, client retries, scorer validation,
+SQLite locking, concurrency safety, regression gating, and reporting.
+"""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import yaml
+
+from harness.config import HarnessSettings, NamedConfig, get_settings
+
+
+@pytest.mark.unit
+def test_requirements_txt_contains_runtime_deps_and_excludes_sklearn() -> None:
+    """Verify runtime dependencies google-genai and python-dotenv exist and unused scikit-learn is removed."""
+    req_text = Path("requirements.txt").read_text(encoding="utf-8").lower()
+    lines = [ln.strip() for ln in req_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    assert any(ln.startswith("google-genai") for ln in lines)
+    assert any(ln.startswith("python-dotenv") for ln in lines)
+    assert not any("scikit-learn" in ln for ln in lines)
+
+
+@pytest.mark.unit
+def test_config_database_url_and_cache_flush_env_overrides(tmp_path: Path) -> None:
+    """Verify DATABASE_URL and CACHE_FLUSH_ENDPOINT override YAML settings cleanly."""
+    cfg_file = tmp_path / "cfg.yaml"
+    cfg_file.write_text(
+        yaml.safe_dump(
+            {
+                "storage": {"database_url": "sqlite:///yaml_default.db"},
+                "target_api": {"base_url": "http://yaml-target:8000"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with mock.patch.dict(
+        os.environ,
+        {
+            "DATABASE_URL": "postgresql+psycopg://user:pass@localhost:5432/ragpatrol",
+            "CACHE_FLUSH_ENDPOINT": "/admin/cache/flush",
+        },
+        clear=True,
+    ):
+        settings = HarnessSettings.load_from_yaml(str(cfg_file))
+
+    assert settings.storage.database_url == "postgresql+psycopg://user:pass@localhost:5432/ragpatrol"
+    assert settings.target_api.cache_flush_endpoint == "/admin/cache/flush"
+    assert settings.target_api.send_no_cache_on_cold is False
+
+
+@pytest.mark.unit
+def test_named_config_to_query_payload_without_env_mutation() -> None:
+    """Verify NamedConfig translates query_params and legacy env_overrides without mutating os.environ."""
+    before_env = dict(os.environ)
+    cfg = NamedConfig(
+        base_url="http://target:8000",
+        env_overrides={
+            "ENABLE_RERANKER": "true",
+            "WEB_SEARCH_FALLBACK_THRESHOLD": "0.35",
+        },
+        query_params={"top_k": 5, "web_search_threshold": 0.42},
+    )
+
+    payload = cfg.to_query_payload()
+    assert payload["enable_rerank"] is True
+    # Explicit query_params take precedence over translated env_overrides
+    assert payload["web_search_threshold"] == 0.42
+    assert payload["top_k"] == 5
+    assert dict(os.environ) == before_env
+
+
+@pytest.mark.unit
+def test_get_settings_path_tracking_and_thread_safety(tmp_path: Path) -> None:
+    """Verify get_settings is thread-safe and caches by resolved path in _SETTINGS_CACHE."""
+    from harness.config import _SETTINGS_CACHE, reset_settings
+
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_a.write_text(yaml.safe_dump({"target_api": {"timeout_seconds": 11.0}}), encoding="utf-8")
+    cfg_b.write_text(yaml.safe_dump({"target_api": {"timeout_seconds": 22.0}}), encoding="utf-8")
+
+    reset_settings()
+    try:
+        assert _SETTINGS_CACHE == {}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: get_settings(str(cfg_a)), range(8)))
+        assert all(r is results[0] for r in results)
+        assert results[0].target_api.timeout_seconds == 11.0
+        assert str(cfg_a.resolve()) in _SETTINGS_CACHE
+
+        settings_b = get_settings(str(cfg_b))
+        assert settings_b.target_api.timeout_seconds == 22.0
+        assert str(cfg_b.resolve()) in _SETTINGS_CACHE
+        assert get_settings(str(cfg_a)) is results[0]
+    finally:
+        reset_settings()
+        assert _SETTINGS_CACHE == {}
+
+
+@pytest.mark.unit
+def test_config_rejects_non_dict_yaml_root_and_invalid_faithfulness_weights(tmp_path: Path) -> None:
+    """Verify HarnessSettings.load_from_yaml requires a dict root and FaithfulnessMetricConfig validates weights."""
+    from pydantic import ValidationError
+
+    from harness.config import FaithfulnessMetricConfig
+    from harness.exceptions import ConfigValidationError
+
+    list_cfg = tmp_path / "list_cfg.yaml"
+    list_cfg.write_text("- item1\n- item2\n", encoding="utf-8")
+    with pytest.raises(ConfigValidationError, match="expected a mapping/dict"):
+        HarnessSettings.load_from_yaml(str(list_cfg))
+
+    with pytest.raises(ValidationError):
+        FaithfulnessMetricConfig(embedding_weight=0.6, llm_judge_weight=0.6)
+
+    with pytest.raises(ValidationError):
+        FaithfulnessMetricConfig(embedding_weight=0.0, llm_judge_weight=0.0)

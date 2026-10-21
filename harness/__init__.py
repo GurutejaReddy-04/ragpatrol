@@ -1,7 +1,7 @@
 """
 RAGPatrol — LLM Evaluation & Observability Harness.
 
-A surgical regression gating tool for evaluating black-box RAG systems across
+Regression gating and observability harness for evaluating RAG systems across
 retrieval accuracy, answer faithfulness, and latency percentiles.
 """
 
