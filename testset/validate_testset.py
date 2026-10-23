@@ -13,7 +13,7 @@ import logging
 import re
 import sys
 from pathlib import Path
-from typing import Any, Tuple
+
 import yaml
 
 logging.basicConfig(
@@ -33,7 +33,7 @@ REQUIRED_FIELDS = {
 }
 
 
-def validate_testset(path: Path = DEFAULT_TESTSET_PATH) -> Tuple[bool, list[str]]:
+def validate_testset(path: Path = DEFAULT_TESTSET_PATH) -> tuple[bool, list[str]]:
     """
     Validate the specified questions.yaml dataset against schema invariants.
 
@@ -44,7 +44,7 @@ def validate_testset(path: Path = DEFAULT_TESTSET_PATH) -> Tuple[bool, list[str]
         return False, [f"Testset file not found: {path}"]
 
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = yaml.safe_load(f)
     except Exception as e:
         return False, [f"Failed to parse YAML file at {path}: {e}"]
@@ -71,47 +71,54 @@ def validate_testset(path: Path = DEFAULT_TESTSET_PATH) -> Tuple[bool, list[str]
                 )
 
         qid = item.get("id")
-        if qid:
+        qid_label = qid if isinstance(qid, str) and qid.strip() else f"#{idx}"
+        if not isinstance(qid, str) or not qid.strip():
+            if "id" in item and isinstance(qid, str):
+                errors.append(f"Item #{idx} has an empty or whitespace-only 'id'.")
+        else:
             # 2. Duplicate ID check
             if qid in seen_ids:
                 errors.append(f"Duplicate question id detected: '{qid}'.")
             seen_ids.add(qid)
 
-            # Check question length
-            q_text = str(item.get("question", "")).strip()
-            if not q_text:
-                errors.append(f"Question '{qid}' has an empty or whitespace-only question body.")
+        # Check question length regardless of whether id is valid
+        question = item.get("question")
+        if isinstance(question, str) and not question.strip():
+            errors.append(f"Question '{qid_label}' has an empty or whitespace-only question body.")
 
         # 3. Non-empty ground_truth_chunk_ids check
         chunk_ids = item.get("ground_truth_chunk_ids")
         if isinstance(chunk_ids, list):
             if len(chunk_ids) == 0:
                 errors.append(
-                    f"Question '{qid or idx}' has an empty 'ground_truth_chunk_ids' list. "
+                    f"Question '{qid_label}' has an empty 'ground_truth_chunk_ids' list. "
                     f"Every evaluation query must define at least one target or sentinel chunk."
                 )
             else:
                 # 4. Pattern check (warning only — non-blocking)
                 for chunk_id in chunk_ids:
                     if not isinstance(chunk_id, str):
-                        errors.append(f"Question '{qid}' contains non-string chunk ID: {chunk_id}")
+                        errors.append(f"Question '{qid_label}' contains non-string chunk ID: {chunk_id}")
                     elif not EXPECTED_CHUNK_ID_PATTERN.match(chunk_id):
                         logger.warning(
                             "Chunk ID '%s' in question '%s' doesn't match expected pattern "
                             "'doc_<doc_id>_chunk_<page>'. Suggestion: follow doc_[name]_chunk_[id].",
                             chunk_id,
-                            qid,
+                            qid_label,
                         )
         elif "ground_truth_chunk_ids" in item:
-            errors.append(f"Question '{qid}' ground_truth_chunk_ids must be a list.")
+            errors.append(f"Question '{qid_label}' ground_truth_chunk_ids must be a list.")
 
         # 5. Category taxonomy check
         category = item.get("category")
-        if category and str(category).lower() not in ALLOWED_CATEGORIES:
-            errors.append(
-                f"Question '{qid}' has invalid category '{category}'. "
-                f"Allowed categories: {', '.join(sorted(ALLOWED_CATEGORIES))}."
-            )
+        if isinstance(category, str):
+            if not category.strip():
+                errors.append(f"Question '{qid_label}' has an empty or whitespace-only 'category'.")
+            elif category.lower() not in ALLOWED_CATEGORIES:
+                errors.append(
+                    f"Question '{qid_label}' has invalid category '{category}'. "
+                    f"Allowed categories: {', '.join(sorted(ALLOWED_CATEGORIES))}."
+                )
 
     is_valid = len(errors) == 0
     return is_valid, errors

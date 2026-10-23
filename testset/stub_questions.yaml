@@ -1,9 +1,7 @@
-# ====================================================================
 # Evaluation Test Set for Stub RAG Application (Generality Proof)
 #
 # Provenance: Dedicated 5-question test set evaluating the independent
 # stub API on port 8001 with alternative response schemas.
-# ====================================================================
 
 - id: stub_q01
   question: How do coroutines and event loops work in Python asyncio?

@@ -120,3 +120,128 @@ def test_config_rejects_non_dict_yaml_root_and_invalid_faithfulness_weights(tmp_
 
     with pytest.raises(ValidationError):
         FaithfulnessMetricConfig(embedding_weight=0.0, llm_judge_weight=0.0)
+
+
+@pytest.mark.unit
+def test_contracts_reject_malformed_canonical_and_stub_with_rag_response_error() -> None:
+    """Verify malformed stub and canonical payloads consistently raise RAGResponseError."""
+    from harness.clients.contracts import normalize_stub_response, normalize_target_response
+    from harness.exceptions import RAGResponseError
+
+    with pytest.raises(RAGResponseError):
+        normalize_stub_response({"unexpected": 123})
+
+    with pytest.raises(RAGResponseError):
+        normalize_target_response({"unexpected": 123}, adapter="auto")
+
+    with pytest.raises(RAGResponseError):
+        normalize_target_response({"answer": "ok", "retrieved_chunks": "not_a_list"}, adapter="auto")
+
+
+@pytest.mark.unit
+def test_contracts_removeprefix_non_finite_scores_and_metadata_validation() -> None:
+    """Verify stub doc_ prefix uses removeprefix, non-finite scores raise RAGResponseError, and metadata is validated."""
+    from harness.clients.contracts import (
+        normalize_citebase_response,
+        normalize_stub_response,
+        normalize_target_response,
+    )
+    from harness.exceptions import RAGResponseError
+
+    stub_resp = normalize_stub_response(
+        {
+            "answer_text": "Ok",
+            "sources": [{"doc": "doc_my_doc_1", "page": 2, "content": "Passage", "score": 0.9}],
+            "response_time_ms": 12.0,
+        }
+    )
+    assert stub_resp.retrieved_chunks[0].chunk_id == "doc_my_doc_1_chunk_2"
+
+    for bad_score in (float("nan"), float("inf")):
+        with pytest.raises(RAGResponseError):
+            normalize_stub_response(
+                {
+                    "answer_text": "Ok",
+                    "sources": [{"doc": "guide", "page": 1, "content": "Text", "score": bad_score}],
+                }
+            )
+        with pytest.raises(RAGResponseError):
+            normalize_citebase_response(
+                {
+                    "answer": "Ok",
+                    "sources": [{"source": "guide.pdf", "page": 1, "score": bad_score}],
+                }
+            )
+        with pytest.raises(RAGResponseError):
+            normalize_target_response(
+                {
+                    "answer": "Ok",
+                    "retrieved_chunks": [{"chunk_id": "c1", "source_doc": "g.pdf", "score": bad_score}],
+                },
+                adapter="auto",
+            )
+
+    with pytest.raises(RAGResponseError):
+        normalize_stub_response(
+            {
+                "answer_text": "Ok",
+                "sources": [{"doc": "guide", "page": 1, "content": "Text", "score": True}],
+            }
+        )
+    with pytest.raises(RAGResponseError):
+        normalize_target_response(
+            {
+                "answer": "Ok",
+                "retrieved_chunks": [{"chunk_id": "c1", "source_doc": "g.pdf", "score": True}],
+            },
+            adapter="auto",
+        )
+
+    null_meta_resp = normalize_target_response(
+        {
+            "answer": "Ok",
+            "retrieved_chunks": [{"chunk_id": "c1", "text": "Body", "source_doc": "g.pdf", "metadata": None}],
+        },
+        adapter="auto",
+    )
+    assert null_meta_resp.retrieved_chunks[0].metadata == {}
+
+    with pytest.raises(RAGResponseError):
+        normalize_target_response(
+            {
+                "answer": "Ok",
+                "retrieved_chunks": [{"chunk_id": "c1", "text": "Body", "source_doc": "g.pdf", "metadata": "bad"}],
+            },
+            adapter="auto",
+        )
+
+
+@pytest.mark.unit
+def test_contracts_reject_malformed_list_elements_and_non_string_answers() -> None:
+    """Reject non-dict/non-str elements inside sources/retrieved_chunks and non-string answer values."""
+    from harness.clients.contracts import normalize_stub_response, normalize_target_response
+    from harness.exceptions import RAGResponseError
+
+    for bad_item in (123, None, True, ["nested"]):
+        with pytest.raises(RAGResponseError):
+            normalize_stub_response({"answer_text": "Ok", "sources": [bad_item]})
+        with pytest.raises(RAGResponseError):
+            normalize_target_response({"answer": "Ok", "retrieved_chunks": [bad_item]}, adapter="auto")
+
+    for bad_answer in (123, False, 0, {"nested": 1}, ["list"]):
+        with pytest.raises(RAGResponseError):
+            normalize_stub_response({"answer_text": bad_answer, "sources": []})
+        with pytest.raises(RAGResponseError):
+            normalize_target_response({"answer": bad_answer, "retrieved_chunks": []}, adapter="auto")
+
+    for bad_field in (123, {"nested": 1}, ["list"]):
+        with pytest.raises(RAGResponseError):
+            normalize_stub_response({"answer_text": "Ok", "sources": [{"doc": bad_field, "content": "text"}]})
+        with pytest.raises(RAGResponseError):
+            normalize_target_response(
+                {"answer": "Ok", "retrieved_chunks": [{"chunk_id": bad_field, "source_doc": "g.pdf"}]},
+                adapter="auto",
+            )
+
+    null_ans = normalize_stub_response({"answer_text": None, "sources": []})
+    assert null_ans.answer == ""

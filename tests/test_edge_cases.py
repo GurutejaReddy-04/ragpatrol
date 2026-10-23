@@ -223,7 +223,7 @@ def test_stub_adapter_unrecognized_schema_raises_value_error():
     'answer_text' and 'sources', it raises ValueError rather than producing garbage.
     """
     invalid_payload = {"unknown_key": "some_value", "data": [1, 2, 3]}
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(RAGResponseError) as exc_info:
         normalize_stub_response(invalid_payload)
     assert "Stub adapter received unrecognized payload schema" in str(exc_info.value)
 

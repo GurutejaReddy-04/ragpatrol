@@ -1,7 +1,8 @@
 """Mock RAG API for testing schema adapters."""
 
 import time
-from typing import Any, Optional, Union
+from typing import Any
+
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -15,8 +16,8 @@ app = FastAPI(
 
 class StubQueryRequest(BaseModel):
     question: str = Field(..., min_length=1, description="Input query text.")
-    collection_name: Optional[str] = Field(default=None, description="Optional collection filter.")
-    filters: Optional[dict[str, Any]] = Field(default=None, description="Optional metadata filters.")
+    collection_name: str | None = Field(default=None, description="Optional collection filter.")
+    filters: dict[str, Any] | None = Field(default=None, description="Optional metadata filters.")
 
 
 class StubSourceItem(BaseModel):
@@ -110,11 +111,11 @@ def health_check() -> dict[str, str]:
 @app.post("/query", response_model=StubQueryResponse)
 def query_knowledge_base(
     request: StubQueryRequest,
-    simulate_error: Optional[int] = Query(
+    simulate_error: int | None = Query(
         default=None,
         description="Simulate HTTP error for robustness testing (e.g., 500, 429, 503).",
     ),
-) -> Union[StubQueryResponse, JSONResponse]:
+) -> StubQueryResponse | JSONResponse:
     """
     Deterministic retrieval against in-memory knowledge store.
 
@@ -130,7 +131,7 @@ def query_knowledge_base(
     start_time = time.perf_counter()
     query_lower = request.question.lower()
 
-    best_match: Optional[dict[str, Any]] = None
+    best_match: dict[str, Any] | None = None
     best_overlap = 0
 
     for entry in KNOWLEDGE_STORE:
@@ -139,25 +140,15 @@ def query_knowledge_base(
             best_overlap = overlap
             best_match = entry
 
-    if best_match is not None and best_overlap > 0:
-        source_item = StubSourceItem(
-            doc=best_match["doc"],
-            page=best_match["page"],
-            content=best_match["content"],
+    selected = best_match if best_match is not None and best_overlap > 0 else KNOWLEDGE_STORE[0]
+    sources = [
+        StubSourceItem(
+            doc=selected["doc"],
+            page=selected["page"],
+            content=selected["content"],
         )
-        answer = best_match["answer_text"]
-        sources = [source_item]
-    else:
-        # Fallback to first document if no specific keyword matched
-        fallback = KNOWLEDGE_STORE[0]
-        sources = [
-            StubSourceItem(
-                doc=fallback["doc"],
-                page=fallback["page"],
-                content=fallback["content"],
-            )
-        ]
-        answer = fallback["answer_text"]
+    ]
+    answer = selected["answer_text"]
 
     elapsed_ms = (time.perf_counter() - start_time) * 1000.0 + 15.0  # Add small realistic baseline
 
@@ -170,4 +161,5 @@ def query_knowledge_base(
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="127.0.0.1", port=8001)

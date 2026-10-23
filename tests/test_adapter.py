@@ -8,6 +8,7 @@ All tests execute offline using deterministic fixtures and httpx MockTransport.
 
 import json
 from typing import Any
+
 import httpx
 import pytest
 
