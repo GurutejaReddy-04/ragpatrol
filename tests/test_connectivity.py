@@ -6,6 +6,7 @@ Skips gracefully if CiteBase is not actively running at the target URL.
 """
 
 import logging
+
 import httpx
 import pytest
 
@@ -13,12 +14,10 @@ from harness.clients.contracts import (
     RAGResponse,
     RetrievedChunk,
     normalize_citebase_response,
-    normalize_target_response,
 )
 from harness.clients.rag_client import RAGClient
-from harness.config import HarnessSettings, get_settings
+from harness.config import HarnessSettings
 from harness.exceptions import ConfigValidationError
-from stub_app.fake_rag_api import app as stub_fastapi_app
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +61,7 @@ def test_rag_client_with_mock_transport() -> None:
     Ensures that RAGClient's health check and query flow work deterministically
     without requiring active sockets.
     """
+
     def mock_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
@@ -102,7 +102,6 @@ def test_rag_client_with_mock_transport() -> None:
         assert chunk.chunk_id == "stub_doc1_chunk1"
         assert chunk.source_doc == "stub_manual.pdf"
         assert response.latency_ms >= 0.0
-
 
 
 @pytest.mark.unit

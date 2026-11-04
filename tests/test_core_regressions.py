@@ -245,3 +245,119 @@ def test_contracts_reject_malformed_list_elements_and_non_string_answers() -> No
 
     null_ans = normalize_stub_response({"answer_text": None, "sources": []})
     assert null_ans.answer == ""
+
+
+@pytest.mark.mocked_integration
+def test_flush_cache_never_uses_redis_and_supports_http_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify flush_cache is strictly HTTP black-box and never touches redis."""
+    import sys
+
+    import httpx
+
+    from harness.clients.rag_client import RAGClient
+
+    # Block any attempt to import redis
+    monkeypatch.setitem(sys.modules, "redis", None)
+    monkeypatch.setenv("REDIS_URL", "redis://should-never-be-called:6379/0")
+
+    called_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(request.url.path)
+        if request.url.path == "/admin/cache/flush":
+            return httpx.Response(200, json={"flushed": True})
+        return httpx.Response(404)
+
+    http_client = httpx.Client(base_url="http://target", transport=httpx.MockTransport(handler))
+
+    client_unconfigured = RAGClient(base_url="http://target", http_client=http_client)
+    assert client_unconfigured.flush_cache() is False
+    assert called_paths == []
+
+    client_configured = RAGClient(
+        base_url="http://target",
+        http_client=http_client,
+        cache_flush_endpoint="/admin/cache/flush",
+    )
+    assert client_configured.flush_cache() is True
+    assert called_paths == ["/admin/cache/flush"]
+
+
+@pytest.mark.mocked_integration
+def test_http_429_503_exhaustion_raises_rag_response_error_and_respects_max_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 429/502/503 retries perform max_retries+1 attempts and raise RAGResponseError, not RAGTimeoutError."""
+    import httpx
+
+    from harness.clients.rag_client import RAGClient
+    from harness.exceptions import RAGResponseError, RAGTimeoutError
+
+    monkeypatch.setattr("time.sleep", lambda *_args, **_kwargs: None)
+
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "2"},
+            text='{"detail":"rate limited"}',
+        )
+
+    http_client = httpx.Client(base_url="http://target", transport=httpx.MockTransport(handler))
+    rag_client = RAGClient(
+        base_url="http://target",
+        http_client=http_client,
+        max_retries=2,
+        retry_backoff_factor=1.5,
+    )
+
+    with pytest.raises(RAGResponseError) as exc_info:
+        rag_client.query("test query")
+
+    assert not isinstance(exc_info.value, RAGTimeoutError)
+    assert exc_info.value.status_code == 429
+    assert "rate limited" in (exc_info.value.response_body or "")
+    # 1 initial attempt + 2 retries = 3 attempts
+    assert attempts == 3
+
+
+@pytest.mark.unit
+def test_retry_backoff_factor_and_default_payload_and_headers() -> None:
+    """Verify retry_backoff_factor wires to wait_exponential and default_payload/extra_headers work without env."""
+    import httpx
+
+    from harness.clients.rag_client import RAGClient
+
+    captured_requests: list[tuple[bytes, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append((request.content, dict(request.headers)))
+        return httpx.Response(200, json={"answer": "ok", "retrieved_chunks": []})
+
+    http_client = httpx.Client(base_url="http://target", transport=httpx.MockTransport(handler))
+    rag_client = RAGClient(
+        base_url="http://target",
+        http_client=http_client,
+        retry_backoff_factor=2.5,
+        default_payload={"enable_rerank": True, "web_search_threshold": 0.35},
+    )
+    assert rag_client.retry_backoff_factor == 2.5
+
+    with mock.patch.dict(os.environ, {}, clear=True):
+        rag_client.query(
+            "What is asyncio?",
+            extra_payload={"web_search_threshold": 0.5},
+            extra_headers={"Cache-Control": "no-cache"},
+        )
+
+    import json
+
+    assert len(captured_requests) == 1
+    body = json.loads(captured_requests[0][0].decode("utf-8"))
+    headers = {k.lower(): v for k, v in captured_requests[0][1].items()}
+    assert body["enable_rerank"] is True
+    assert body["web_search_threshold"] == 0.5
+    assert headers.get("cache-control") == "no-cache"

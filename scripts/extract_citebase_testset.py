@@ -11,7 +11,8 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
+
 import yaml
 
 logging.basicConfig(
@@ -20,18 +21,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("extract_testset")
 
-DEFAULT_CITEBASE_JSON = Path(
-    os.getenv(
-        "CITEBASE_BENCHMARK_PATH",
-        "../Production RAG-as-a-Service — multi-tenant document intelligence API/tests/eval/benchmark_dataset.json",
-    )
-)
+DEFAULT_CITEBASE_JSON = Path(os.getenv("CITEBASE_BENCHMARK_PATH", "data/benchmark_dataset.json"))
 OUTPUT_YAML = Path("testset/questions.yaml")
 
 
 def map_chunk_id(doc_id: str, page: Any) -> str:
     """Normalize CiteBase doc/page to harness chunk ID format."""
-    # We trust no one, so we validate and sanitize inputs
     clean_doc = str(doc_id).strip().replace(" ", "_")
     return f"doc_{clean_doc}_chunk_{page}"
 
@@ -68,7 +63,7 @@ def extract_queries(source_path: Path) -> list[dict[str, Any]]:
         logger.error("Source CiteBase benchmark file not found at %s", source_path)
         raise FileNotFoundError(f"Missing benchmark file: {source_path}")
 
-    with open(source_path, "r", encoding="utf-8") as f:
+    with open(source_path, encoding="utf-8") as f:
         raw_items = json.load(f)
 
     if not isinstance(raw_items, list):
@@ -78,8 +73,8 @@ def extract_queries(source_path: Path) -> list[dict[str, Any]]:
     adapted_items: list[dict[str, Any]] = []
 
     for item in raw_items:
-        qid = str(item.get("id", f"q{len(adapted_items)+1:02d}"))
-        question = item.get("question", "").strip()
+        qid = str(item.get("id", f"q{len(adapted_items) + 1:02d}"))
+        question = str(item.get("question") or "").strip()
 
         if not question:
             logger.warning("Item %s has empty question text. Skipping.", qid)
@@ -98,10 +93,19 @@ def extract_queries(source_path: Path) -> list[dict[str, Any]]:
             logger.warning("Item %s missing ground truth page/doc references.", qid)
 
         # Collection mapping
-        collections = item.get("collection_names", [])
-        if not collections:
+        col_val = item.get("collection_names")
+        if isinstance(col_val, str):
+            col_list = [col_val] if col_val.strip() else []
+        elif isinstance(col_val, list):
+            col_list = [str(c) for c in col_val if c is not None and str(c).strip()]
+        else:
+            col_list = []
+
+        if not col_list:
             logger.warning("Item %s missing 'collection_names'. Defaulting to 'general'.", qid)
             collections = ["general"]
+        else:
+            collections = col_list
 
         # Preserve or derive category
         if "category" in item and item["category"]:
@@ -145,18 +149,16 @@ def write_yaml(items: list[dict[str, Any]], target_path: Path, source_path: Path
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     header = (
-        "# ====================================================================\n"
         "# Curated Evaluation Test Set (Questions v1.0)\n"
         "#\n"
-        f"# Provenance: Derived from CiteBase benchmark dataset\n"
+        "# Provenance: Derived from CiteBase benchmark dataset\n"
         f"# Source: {source_path}\n"
         "# Reference: CiteBase EVALUATION_REPORT.md (25 held-out evaluation queries)\n"
         "#\n"
         "# Categories:\n"
         "#   - easy: single-page factual retrieval\n"
         "#   - ambiguous: multi-page / cross-collection retrieval\n"
-        "#   - edge: out-of-domain queries testing web fallback / 'I don't know'\n"
-        "# ====================================================================\n\n"
+        "#   - edge: out-of-domain queries testing web fallback / 'I don't know'\n\n"
     )
 
     yaml_str = yaml.dump(items, sort_keys=False, width=120, allow_unicode=True)
@@ -168,7 +170,7 @@ def write_yaml(items: list[dict[str, Any]], target_path: Path, source_path: Path
 
 
 def main() -> int:
-    source_arg = sys.argv[1] if len(sys.argv) > 1 else os.getenv("CITEBASE_DATASET_PATH")
+    source_arg = sys.argv[1] if len(sys.argv) > 1 else os.getenv("CITEBASE_BENCHMARK_PATH")
     source_path = Path(source_arg) if source_arg else DEFAULT_CITEBASE_JSON
 
     logger.info("Extracting CiteBase test set from: %s", source_path)
