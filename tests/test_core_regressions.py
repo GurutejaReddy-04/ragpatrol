@@ -361,3 +361,151 @@ def test_retry_backoff_factor_and_default_payload_and_headers() -> None:
     assert body["enable_rerank"] is True
     assert body["web_search_threshold"] == 0.5
     assert headers.get("cache-control") == "no-cache"
+
+
+@pytest.mark.unit
+def test_retrieval_scorer_ignores_whitespace_and_none_ids() -> None:
+    """Verify whitespace-only and None chunk IDs do not inflate retrieval F1."""
+    from harness.scorers.retrieval import RetrievalScorer, compute_retrieval_metrics
+
+    scorer = RetrievalScorer()
+    res = scorer.score(["   ", "\t", None], [""])  # type: ignore[list-item]
+    assert res.precision == 0.0
+    assert res.recall == 0.0
+    assert res.f1 == 0.0
+    assert res.retrieved_count == 0
+    assert res.ground_truth_count == 0
+
+    helper_res = compute_retrieval_metrics(["  ", None], [" "])  # type: ignore[list-item]
+    assert helper_res == {"precision": 0.0, "recall": 0.0, "f1": 0.0}
+
+
+@pytest.mark.unit
+def test_latency_profiler_filters_none_bool_inf_nan() -> None:
+    """Verify LatencyProfiler skips None, bool, negative, NaN, and Inf measurements safely."""
+    import math
+
+    from harness.scorers.latency import LatencyProfiler
+
+    profiler = LatencyProfiler()
+    profile = profiler.compute_percentiles(
+        [10.0, None, True, float("inf"), float("nan"), -5.0, 20.0]  # type: ignore[list-item]
+    )
+    assert profile.sample_count == 2
+    assert profile.p50_ms == 15.0
+    assert profile.min_ms == 10.0
+    assert profile.max_ms == 20.0
+    assert math.isfinite(profile.std_ms)
+
+
+@pytest.mark.unit
+def test_faithfulness_reasoning_with_unavailable_not_flagged_when_judge_ok() -> None:
+    """Verify natural-language reasoning mentioning 'unavailable' does not cause false hallucination."""
+    from unittest.mock import MagicMock
+
+    from harness.scorers.faithfulness import FaithfulnessScorer, JudgeCallResult
+
+    scorer = FaithfulnessScorer(embedding_weight=0.4, llm_judge_weight=0.6)
+    scorer.compute_embedding_similarity = MagicMock(return_value=(0.8, 2.0))  # type: ignore[method-assign]
+    scorer.call_llm_judge = MagicMock(  # type: ignore[method-assign]
+        return_value=JudgeCallResult(
+            score=5.0,
+            reasoning="The answer accurately notes the cache was unavailable during failover.",
+            unsupported_claims=[],
+            latency_ms=12.0,
+            raw_response='{"faithfulness_score": 5}',
+            judge_ok=True,
+        )
+    )
+
+    res = scorer.score("What happened?", "Cache was unavailable during failover.", ["Cache was unavailable."])
+    assert res.is_hallucination is False
+    assert res.faithfulness_score == pytest.approx(0.92, abs=1e-4)
+
+
+@pytest.mark.unit
+def test_faithfulness_parse_judge_json_validation() -> None:
+    """Verify raw_decode handles trailing braces and rejects NaN/Inf/bool scores and invalid claims."""
+    from harness.scorers.faithfulness import FaithfulnessScorer
+
+    scorer = FaithfulnessScorer()
+
+    # Trailing text containing braces should still parse first JSON object cleanly
+    score, reasoning, claims = scorer._parse_judge_json(
+        '{"faithfulness_score": 4, "reasoning": "Solid", "unsupported_claims": "none"} Note: {trailing}'
+    )
+    assert score == 4.0
+    assert reasoning == "Solid"
+    assert claims == []
+
+    # Null unsupported_claims must not raise TypeError
+    _, _, claims_null = scorer._parse_judge_json(
+        '{"faithfulness_score": 5, "reasoning": "Ok", "unsupported_claims": null}'
+    )
+    assert claims_null == []
+
+    # NaN, Inf, and bool scores must be rejected instead of inflating to 5.0 or coercing to 1.0
+    for bad_json in (
+        '{"faithfulness_score": NaN, "reasoning": "x"}',
+        '{"faithfulness_score": "nan", "reasoning": "x"}',
+        '{"faithfulness_score": Infinity, "reasoning": "x"}',
+        '{"faithfulness_score": true, "reasoning": "x"}',
+        '{"faithfulness_score": 4, "unsupported_claims": 123}',
+    ):
+        with pytest.raises(ValueError):
+            scorer._parse_judge_json(bad_json)
+
+
+@pytest.mark.unit
+def test_faithfulness_judge_client_thread_safety_and_key_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _get_gemini_client is thread-safe and prefers JUDGE_API_KEY over GEMINI_API_KEY."""
+    import sys
+    import types
+
+    created_keys: list[str] = []
+
+    class FakeGenAIClient:
+        def __init__(self, api_key: str) -> None:
+            created_keys.append(api_key)
+
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeGenAIClient  # type: ignore[attr-defined]
+    fake_google = types.ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    monkeypatch.setenv("JUDGE_API_KEY", "primary-judge-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "secondary-gemini-key")
+
+    from harness.scorers.faithfulness import FaithfulnessScorer
+
+    scorer = FaithfulnessScorer()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        clients = list(pool.map(lambda _: scorer._get_gemini_client(), range(8)))
+
+    assert all(c is clients[0] for c in clients)
+    assert created_keys == ["primary-judge-key"]
+
+
+@pytest.mark.unit
+def test_faithfulness_scorer_rejects_invalid_weights_and_nan_similarity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify FaithfulnessScorer rejects invalid weights (>1.0, <=0, NaN) and raises ScoringError on NaN similarity."""
+    from types import SimpleNamespace
+
+    from harness.exceptions import ScoringError
+    from harness.scorers import faithfulness as faith_mod
+    from harness.scorers.faithfulness import FaithfulnessScorer
+
+    for emb_w, judge_w in ((0.6, 0.5), (0.0, 0.0), (-0.1, 0.5), (float("nan"), 0.5)):
+        with pytest.raises(ValueError):
+            FaithfulnessScorer(embedding_weight=emb_w, llm_judge_weight=judge_w)
+
+    scorer = FaithfulnessScorer()
+    fake_model = mock.MagicMock()
+    fake_model.encode.side_effect = ["emb_a", "emb_c"]
+    monkeypatch.setattr(faith_mod, "get_embedding_model", lambda: fake_model)
+    monkeypatch.setattr(faith_mod.util, "cos_sim", lambda _a, _b: SimpleNamespace(item=lambda: float("nan")))
+
+    with pytest.raises(ScoringError, match="Non-finite embedding similarity"):
+        scorer.compute_embedding_similarity("Generated answer", "Retrieved context")

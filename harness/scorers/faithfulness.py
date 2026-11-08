@@ -8,23 +8,26 @@ topical drift detection with a Gemini LLM-as-a-judge for nuanced factual groundi
 import html
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
-from typing import Any, Optional, Sequence
-import numpy as np
+from collections.abc import Sequence
+from typing import Any, NamedTuple
+
 from pydantic import BaseModel, Field
 from sentence_transformers import SentenceTransformer, util
 
-from harness.exceptions import EmbeddingModelError
+from harness.exceptions import EmbeddingModelError, ScoringError
 
 logger = logging.getLogger(__name__)
 
 # Global singleton for sentence-transformers model
 _EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
-_EMBEDDING_MODEL: Optional[SentenceTransformer] = None
+_EMBEDDING_MODEL: SentenceTransformer | None = None
 _EMBEDDING_LOCK = threading.Lock()
+_EMBEDDING_ENCODE_LOCK = threading.Lock()
 
 
 def get_embedding_model() -> SentenceTransformer:
@@ -39,16 +42,27 @@ def get_embedding_model() -> SentenceTransformer:
                 except Exception as e:
                     logger.error(
                         "Failed to load embedding model '%s': %s",
-                        _EMBEDDING_MODEL_NAME, e,
+                        _EMBEDDING_MODEL_NAME,
+                        e,
                     )
-                    raise EmbeddingModelError(
-                        f"Cannot load embedding model '{_EMBEDDING_MODEL_NAME}': {e}"
-                    ) from e
+                    raise EmbeddingModelError(f"Cannot load embedding model '{_EMBEDDING_MODEL_NAME}': {e}") from e
     return _EMBEDDING_MODEL
+
+
+class JudgeCallResult(NamedTuple):
+    """Structured result from an LLM-as-a-judge invocation with explicit success flag."""
+
+    score: float
+    reasoning: str
+    unsupported_claims: list[str]
+    latency_ms: float
+    raw_response: str | None
+    judge_ok: bool
 
 
 class FaithfulnessResult(BaseModel):
     """Result of dual-signal faithfulness and groundedness evaluation."""
+
     faithfulness_score: float = Field(default=0.0, ge=0.0, le=1.0)
     embedding_similarity: float = Field(default=0.0, ge=0.0, le=1.0)
     llm_judge_score: float = Field(default=1.0, ge=1.0, le=5.0)
@@ -57,7 +71,8 @@ class FaithfulnessResult(BaseModel):
     unsupported_claims: list[str] = Field(default_factory=list)
     embedding_latency_ms: float = Field(default=0.0, ge=0.0)
     judge_latency_ms: float = Field(default=0.0, ge=0.0)
-    raw_judge_response: Optional[str] = Field(default=None)
+    raw_judge_response: str | None = Field(default=None)
+    judge_evaluated: bool = Field(default=False)
 
 
 class FaithfulnessScorer:
@@ -75,9 +90,10 @@ class FaithfulnessScorer:
         llm_judge_weight: float = 0.6,
         embedding_threshold: float = 0.5,
         judge_score_threshold: float = 2.0,
-        gemini_client: Optional[Any] = None,
+        gemini_client: Any | None = None,
         model_name: str = "gemini-2.5-flash",
         temperature: float = 0.0,
+        api_key: str | None = None,
     ) -> None:
         """
         Initialize the dual-signal scorer.
@@ -87,14 +103,27 @@ class FaithfulnessScorer:
         :param gemini_client: Optional injected client (e.g. mock client for tests).
         :param model_name: Gemini model identifier.
         :param temperature: Generation temperature for judge LLM.
+        :param api_key: Optional explicit API key injected from HarnessSettings.
         """
+        if not (math.isfinite(embedding_weight) and math.isfinite(llm_judge_weight)):
+            raise ValueError("embedding_weight and llm_judge_weight must be finite numbers.")
+        if embedding_weight < 0.0 or llm_judge_weight < 0.0:
+            raise ValueError("embedding_weight and llm_judge_weight must be non-negative.")
+        total_weight = embedding_weight + llm_judge_weight
+        if not (0.0 < total_weight <= 1.0 + 1e-9):
+            raise ValueError(f"embedding_weight + llm_judge_weight must be in (0.0, 1.0], got {total_weight!r}.")
+        if not (math.isfinite(embedding_threshold) and math.isfinite(judge_score_threshold)):
+            raise ValueError("embedding_threshold and judge_score_threshold must be finite numbers.")
+
         self.embedding_weight = embedding_weight
         self.llm_judge_weight = llm_judge_weight
         self.embedding_threshold = embedding_threshold
         self.judge_score_threshold = judge_score_threshold
         self._gemini_client = gemini_client
+        self._client_lock = threading.Lock()
         self.model_name = model_name
         self.temperature = temperature
+        self._api_key = api_key
         logger.debug(
             "FaithfulnessScorer initialized (weights: emb=%.2f, judge=%.2f, temp=%.1f)",
             embedding_weight,
@@ -117,13 +146,16 @@ class FaithfulnessScorer:
             return 0.0, (time.perf_counter() - t0) * 1000.0
 
         model = get_embedding_model()
-        # Encode answer and context passages
-        emb_answer = model.encode(answer.strip(), convert_to_tensor=True)
-        emb_context = model.encode(context_text.strip(), convert_to_tensor=True)
-
-        raw_sim = util.cos_sim(emb_answer, emb_context).item()
+        # Serialize encode calls to prevent PyTorch/tokenizer thread contention under concurrent judge scoring
+        with _EMBEDDING_ENCODE_LOCK:
+            emb_answer = model.encode(answer.strip(), convert_to_tensor=True)
+            emb_context = model.encode(context_text.strip(), convert_to_tensor=True)
+            raw_sim = util.cos_sim(emb_answer, emb_context).item()
+        val = float(raw_sim)
+        if not math.isfinite(val):
+            raise ScoringError(f"Non-finite embedding similarity computed: {raw_sim!r}")
         # Clip negative cosine values to 0.0
-        normalized_sim = max(0.0, min(1.0, float(raw_sim)))
+        normalized_sim = max(0.0, min(1.0, val))
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return round(normalized_sim, 4), round(latency_ms, 2)
 
@@ -132,11 +164,11 @@ class FaithfulnessScorer:
         question: str,
         context_text: str,
         answer: str,
-    ) -> tuple[float, str, list[str], float, Optional[str]]:
+    ) -> JudgeCallResult:
         """
         Invoke Gemini LLM-as-a-judge with structured JSON prompt and defensive retries.
 
-        :return: (judge_score_1_to_5, reasoning, unsupported_claims, latency_ms, raw_response)
+        :return: JudgeCallResult(score, reasoning, unsupported_claims, latency_ms, raw_response, judge_ok)
         """
         t0 = time.perf_counter()
         # Structurally escape XML delimiters in untrusted inputs to prevent prompt injection and tag breakout
@@ -165,7 +197,14 @@ class FaithfulnessScorer:
         if client is None:
             logger.warning("Gemini client unavailable. Skipping LLM judge call.")
             latency_ms = (time.perf_counter() - t0) * 1000.0
-            return 3.0, "Gemini client unconfigured or unavailable", [], round(latency_ms, 2), None
+            return JudgeCallResult(
+                3.0,
+                "Gemini client unconfigured or unavailable",
+                [],
+                round(latency_ms, 2),
+                None,
+                False,
+            )
 
         raw_text = None
         for attempt in range(1, 3):
@@ -179,60 +218,104 @@ class FaithfulnessScorer:
                 raw_text = response.text if hasattr(response, "text") else str(response)
                 score, reasoning, claims = self._parse_judge_json(raw_text)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                return score, reasoning, claims, round(latency_ms, 2), raw_text
+                return JudgeCallResult(score, reasoning, claims, round(latency_ms, 2), raw_text, True)
             except Exception as e:
                 logger.warning("LLM judge attempt %d failed: %s", attempt, e)
                 if attempt == 2:
                     latency_ms = (time.perf_counter() - t0) * 1000.0
-                    return (
+                    return JudgeCallResult(
                         3.0,
                         f"Judge parsing failed after 2 attempts: {e}",
                         [],
                         round(latency_ms, 2),
                         raw_text,
+                        False,
                     )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        return 3.0, "Judge invocation error", [], round(latency_ms, 2), raw_text
+        return JudgeCallResult(3.0, "Judge invocation error", [], round(latency_ms, 2), raw_text, False)
 
     def _get_gemini_client(self) -> Any:
-        """Resolve or initialize the Gemini client."""
+        """Resolve or initialize the Gemini client thread-safely."""
         if self._gemini_client is not None:
             return self._gemini_client
 
-        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("JUDGE_API_KEY")
-        if not api_key:
-            return None
+        with self._client_lock:
+            if self._gemini_client is not None:
+                return self._gemini_client
 
-        try:
-            from google import genai
-            self._gemini_client = genai.Client(api_key=api_key)
-            return self._gemini_client
-        except Exception as e:
-            logger.error("Failed to instantiate google.genai.Client: %s", e)
-            return None
+            api_key = self._api_key or os.getenv("JUDGE_API_KEY") or os.getenv("GEMINI_API_KEY")
+            if not api_key:
+                return None
+
+            try:
+                from google import genai
+
+                self._gemini_client = genai.Client(api_key=api_key)
+                return self._gemini_client
+            except Exception as e:
+                logger.error("Failed to instantiate google.genai.Client: %s", e)
+                return None
 
     def _parse_judge_json(self, raw_text: str) -> tuple[float, str, list[str]]:
         """
-        Defensively parse JSON from model output, stripping markdown code fences.
+        Defensively parse JSON from model output using non-greedy raw_decode and strict field validation.
         """
         if not raw_text:
             raise ValueError("Empty response from LLM judge.")
 
-        # Clean markdown code blocks
+        # Strip surrounding markdown code fences
         clean_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text.strip(), flags=re.MULTILINE)
-        match = re.search(r"\{.*\}", clean_text, re.DOTALL)
-        if not match:
+        start = clean_text.find("{")
+        if start == -1:
             raise ValueError(f"No JSON object detected in response: {raw_text[:100]}")
 
-        payload = json.loads(match.group(0))
-        raw_score = payload.get("faithfulness_score", 3)
+        payload, _ = json.JSONDecoder().raw_decode(clean_text, start)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Expected JSON object from LLM judge, got {type(payload).__name__}")
+
+        if "faithfulness_score" not in payload or payload["faithfulness_score"] is None:
+            raise ValueError("Missing 'faithfulness_score' in LLM judge JSON.")
+        raw_score = payload["faithfulness_score"]
+        if isinstance(raw_score, bool):
+            raise ValueError(f"Invalid boolean 'faithfulness_score': {raw_score!r}")
         score = float(raw_score)
-        # Clamp to 1.0 - 5.0
+        if not math.isfinite(score):
+            raise ValueError(f"Non-finite 'faithfulness_score': {raw_score!r}")
         score = max(1.0, min(5.0, score))
-        reasoning = str(payload.get("reasoning", ""))
-        claims = list(payload.get("unsupported_claims", []))
+
+        raw_reasoning = payload.get("reasoning", "")
+        reasoning = "" if raw_reasoning is None else str(raw_reasoning)
+
+        raw_claims = payload.get("unsupported_claims", [])
+        if raw_claims is None:
+            claims: list[str] = []
+        elif isinstance(raw_claims, list):
+            claims = [str(c) for c in raw_claims if c is not None]
+        elif isinstance(raw_claims, str):
+            stripped = raw_claims.strip()
+            claims = [] if (not stripped or stripped.lower() == "none") else [stripped]
+        else:
+            raise ValueError(f"Expected list or null for 'unsupported_claims', got {type(raw_claims).__name__}")
+
         return score, reasoning, claims
+
+    def close(self) -> None:
+        """Close and reset the Gemini client under lock if it exposes a close method."""
+        with self._client_lock:
+            client = self._gemini_client
+            self._gemini_client = None
+            if client is not None and callable(getattr(client, "close", None)):
+                try:
+                    client.close()
+                except Exception as e:
+                    logger.warning("Failed to close Gemini client: %s", e)
+
+    def __enter__(self) -> "FaithfulnessScorer":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
 
     def score(
         self,
@@ -264,6 +347,7 @@ class FaithfulnessScorer:
                 embedding_latency_ms=0.0,
                 judge_latency_ms=0.0,
                 raw_judge_response=None,
+                judge_evaluated=False,
             )
 
         # 1. Embedding Signal
@@ -277,26 +361,21 @@ class FaithfulnessScorer:
             reasoning = "Dry-run mode: evaluated via embedding similarity proxy."
             claims: list[str] = []
             judge_lat = 0.0
-            raw_judge = None
+            raw_judge: str | None = None
+            judge_failed = False
+            judge_evaluated = True
         else:
-            judge_score, reasoning, claims, judge_lat, raw_judge = self.call_llm_judge(
+            judge_score, reasoning, claims, judge_lat, raw_judge, judge_ok = self.call_llm_judge(
                 question=question,
                 context_text=context_text,
                 answer=answer,
             )
+            judge_failed = not judge_ok
+            judge_evaluated = judge_ok
 
-        # 3. Combined Score with dynamic weight fallback.
-        # When the LLM judge is unavailable or failed, fall back to 100% embedding
-        # instead of contributing a misleading constant from the default score.
-        _JUDGE_FAILURE_MARKERS = (
-            "unconfigured", "unavailable", "failed after", "invocation error",
-        )
-        judge_failed = any(marker in reasoning.lower() for marker in _JUDGE_FAILURE_MARKERS)
-
+        # 3. Combined Score with explicit-status weight fallback.
         if judge_failed and not dry_run:
-            logger.warning(
-                "LLM judge unavailable — falling back to 100%% embedding weight."
-            )
+            logger.warning("LLM judge unavailable — falling back to 100%% embedding weight.")
             effective_emb_weight = 1.0
             effective_judge_weight = 0.0
         else:
@@ -313,9 +392,7 @@ class FaithfulnessScorer:
         # Also flag as hallucination when the judge is unavailable, because the
         # absence of verification is itself a reliability concern.
         is_hallucination = (
-            (judge_score <= self.judge_score_threshold)
-            or (emb_sim < self.embedding_threshold)
-            or judge_failed
+            (judge_score <= self.judge_score_threshold) or (emb_sim < self.embedding_threshold) or judge_failed
         )
 
         return FaithfulnessResult(
@@ -328,4 +405,5 @@ class FaithfulnessScorer:
             embedding_latency_ms=emb_lat,
             judge_latency_ms=judge_lat,
             raw_judge_response=raw_judge,
+            judge_evaluated=judge_evaluated,
         )

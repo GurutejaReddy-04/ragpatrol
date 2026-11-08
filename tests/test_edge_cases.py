@@ -164,8 +164,10 @@ def test_dynamic_weight_fallback_and_hallucination_flag():
     scorer = FaithfulnessScorer(embedding_weight=0.4, llm_judge_weight=0.6)
 
     # Mock call_llm_judge to return failure/unavailable reasoning
+    from harness.scorers.faithfulness import JudgeCallResult
+
     scorer.call_llm_judge = MagicMock(
-        return_value=(3.0, "Gemini client unconfigured or unavailable", [], 10.0, None)
+        return_value=JudgeCallResult(3.0, "Gemini client unconfigured or unavailable", [], 10.0, None, False)
     )
     # Mock embedding similarity to return 0.8
     scorer.compute_embedding_similarity = MagicMock(return_value=(0.8, 5.0))

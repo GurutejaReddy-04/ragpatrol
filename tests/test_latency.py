@@ -5,6 +5,7 @@ Tests percentile math, standard deviation, and cold/warm cache comparison withou
 """
 
 import pytest
+
 from harness.scorers.latency import LatencyProfile, LatencyProfiler
 
 

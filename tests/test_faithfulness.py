@@ -5,12 +5,15 @@ Mocks all LLM judge calls to ensure 100% deterministic, zero-quota execution.
 """
 
 from unittest.mock import MagicMock
+
 import pytest
-from harness.scorers.faithfulness import FaithfulnessScorer, FaithfulnessResult
+
+from harness.scorers.faithfulness import FaithfulnessScorer
 
 
 class MockGeminiResponse:
     """Mock Gemini API response object."""
+
     def __init__(self, text: str) -> None:
         self.text = text
 
@@ -62,12 +65,13 @@ def test_llm_judge_valid_json_response(mock_gemini_client: MagicMock) -> None:
     mock_gemini_client.models.generate_content.return_value = MockGeminiResponse(canned_json)
 
     scorer = FaithfulnessScorer(gemini_client=mock_gemini_client)
-    score, reasoning, claims, lat, raw = scorer.call_llm_judge(
+    score, reasoning, claims, lat, raw, judge_ok = scorer.call_llm_judge(
         question="What is retry policy?",
         context_text="Failed calls retried 3 times.",
         answer="Retried 3 times.",
     )
 
+    assert judge_ok is True
     assert score == 5.0
     assert "completely grounded" in reasoning
     assert len(claims) == 0
@@ -81,12 +85,13 @@ def test_llm_judge_malformed_json_fallback(mock_gemini_client: MagicMock) -> Non
     mock_gemini_client.models.generate_content.return_value = MockGeminiResponse("Sorry, I cannot format as JSON.")
 
     scorer = FaithfulnessScorer(gemini_client=mock_gemini_client)
-    score, reasoning, claims, _, _ = scorer.call_llm_judge(
+    score, reasoning, claims, _, _, judge_ok = scorer.call_llm_judge(
         question="What is retry policy?",
         context_text="Context",
         answer="Answer",
     )
-    # Should fall back defensively to default neutral score (3.0)
+    # Should fall back defensively to default neutral score (3.0) with judge_ok=False
+    assert judge_ok is False
     assert score == 3.0
     assert "failed after 2 attempts" in reasoning
 

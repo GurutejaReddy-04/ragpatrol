@@ -5,6 +5,7 @@ Tests hand-crafted fixtures locking in Precision, Recall, and F1 calculations.
 """
 
 import pytest
+
 from harness.scorers.retrieval import RetrievalScorer, compute_retrieval_metrics
 
 
@@ -49,8 +50,8 @@ def test_partial_overlap(scorer: RetrievalScorer) -> None:
 
     res = scorer.score(retrieved, ground_truth)
     assert res.precision == 0.5  # 1 / 2
-    assert res.recall == 0.5     # 1 / 2
-    assert res.f1 == 0.5         # 2 * 0.5 * 0.5 / (0.5 + 0.5)
+    assert res.recall == 0.5  # 1 / 2
+    assert res.f1 == 0.5  # 2 * 0.5 * 0.5 / (0.5 + 0.5)
     assert res.matched_count == 1
 
 

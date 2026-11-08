@@ -7,7 +7,9 @@ cache performance improvements.
 """
 
 import logging
-from typing import Sequence
+import math
+from collections.abc import Sequence
+
 import numpy as np
 from pydantic import BaseModel, Field
 
@@ -16,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 class LatencyProfile(BaseModel):
     """Statistical summary of query response latencies."""
+
     sample_count: int = Field(default=0, ge=0)
     p50_ms: float = Field(default=0.0, ge=0.0)
     p95_ms: float = Field(default=0.0, ge=0.0)
@@ -24,10 +27,6 @@ class LatencyProfile(BaseModel):
     std_ms: float = Field(default=0.0, ge=0.0)
     min_ms: float = Field(default=0.0, ge=0.0)
     max_ms: float = Field(default=0.0, ge=0.0)
-
-
-# Backward compatibility alias
-LatencyResult = LatencyProfile
 
 
 class LatencyProfiler:
@@ -49,9 +48,22 @@ class LatencyProfiler:
             logger.warning("Empty latency list provided to LatencyProfiler.")
             return LatencyProfile()
 
-        arr = np.array([float(x) for x in latencies_ms if x >= 0.0], dtype=np.float64)
-        if len(arr) == 0:
+        valid_latencies: list[float] = []
+        for x in latencies_ms:
+            if x is None or isinstance(x, bool):
+                continue
+            try:
+                val = float(x)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val >= 0.0:
+                valid_latencies.append(val)
+
+        if not valid_latencies:
+            logger.warning("No valid finite non-negative latencies remaining after filtering.")
             return LatencyProfile()
+
+        arr = np.array(valid_latencies, dtype=np.float64)
 
         return LatencyProfile(
             sample_count=len(arr),
@@ -73,10 +85,14 @@ class LatencyProfiler:
         :param warm: Benchmark LatencyProfile from warm cache run.
         :return: Dictionary containing speedup multipliers across percentiles.
         """
+
         def safe_ratio(c: float, w: float) -> float:
-            if w <= 0.0 or c <= 0.0:
+            if not (math.isfinite(c) and math.isfinite(w)) or w <= 0.0 or c <= 0.0:
                 return 1.0
-            return round(c / w, 2)
+            ratio = c / w
+            if not math.isfinite(ratio):
+                return 1.0
+            return round(ratio, 2)
 
         return {
             "p50_speedup": safe_ratio(cold.p50_ms, warm.p50_ms),
