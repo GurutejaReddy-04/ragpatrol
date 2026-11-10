@@ -3,9 +3,11 @@ Unit tests for DatabaseManager in harness/storage/db.py.
 """
 
 from datetime import datetime, timezone
+
 import pytest
 from sqlalchemy.pool import StaticPool
 
+from harness.exceptions import DatabasePersistenceError
 from harness.storage.db import DatabaseManager
 from harness.storage.models import EvalRun, QuestionResult, RunMetric
 
@@ -28,6 +30,7 @@ def test_create_tables_idempotent(in_memory_db: DatabaseManager) -> None:
 
     # Verify stale pre-v2 schema migration: create raw engine with legacy schema missing provenance columns
     from sqlalchemy import create_engine
+
     stale_engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     with stale_engine.connect() as conn:
         conn.exec_driver_sql(
@@ -71,7 +74,7 @@ def test_create_tables_idempotent(in_memory_db: DatabaseManager) -> None:
 
 @pytest.mark.mocked_integration
 def test_sqlite_timeout_configured() -> None:
-    """Verify SQLite database manager sets timeout in connect_args."""
+    """SQLite DatabaseManager sets timeout in connect_args."""
     db = DatabaseManager(database_url="sqlite:///:memory:", poolclass=StaticPool)
     # Check that create_engine received connect_args with timeout
     assert db.engine is not None
@@ -139,7 +142,7 @@ def test_save_run_with_orm_object(in_memory_db: DatabaseManager) -> None:
 
 @pytest.mark.mocked_integration
 def test_save_run_none_metric_value(in_memory_db: DatabaseManager) -> None:
-    """Verify None metric values safely coalesce to 0.0 without TypeError."""
+    """None metric values coalesce to 0.0 without raising TypeError."""
     run_dict = {
         "id": "run_none_val_003",
         "timestamp": datetime.now(timezone.utc),
@@ -177,12 +180,14 @@ def test_get_latest_run(in_memory_db: DatabaseManager) -> None:
 def test_get_run_history(in_memory_db: DatabaseManager) -> None:
     """Fetch run history ordered chronologically descending."""
     for i in range(5):
-        in_memory_db.save_run({
-            "id": f"run_hist_{i}",
-            "timestamp": datetime(2026, 1, i + 1, tzinfo=timezone.utc),
-            "config_name": "hist_cfg",
-            "stage": "all",
-        })
+        in_memory_db.save_run(
+            {
+                "id": f"run_hist_{i}",
+                "timestamp": datetime(2026, 1, i + 1, tzinfo=timezone.utc),
+                "config_name": "hist_cfg",
+                "stage": "all",
+            }
+        )
 
     history = in_memory_db.get_run_history(config_name="hist_cfg", stage="all", limit=3)
     assert len(history) == 3
@@ -201,3 +206,62 @@ def test_get_run_by_id(in_memory_db: DatabaseManager) -> None:
     assert found.id == "run_specific_id"
 
     assert in_memory_db.get_run_by_id("non_existent_id") is None
+
+
+@pytest.mark.mocked_integration
+def test_save_run_dict_defaults_utc_timestamp(in_memory_db: DatabaseManager) -> None:
+    """save_run populates a UTC timestamp when omitted or None in dict run_data."""
+    saved_missing = in_memory_db.save_run({"id": "run_no_ts", "config_name": "ts_cfg"})
+    assert saved_missing.timestamp is not None
+
+    saved_none = in_memory_db.save_run({"id": "run_none_ts", "timestamp": None, "config_name": "ts_cfg"})
+    assert saved_none.timestamp is not None
+
+
+@pytest.mark.mocked_integration
+def test_save_run_rejects_non_finite_metrics(in_memory_db: DatabaseManager) -> None:
+    """save_run rejects NaN, Inf, and non-numeric metric values with DatabasePersistenceError."""
+    for bad_val in (float("nan"), float("inf"), float("-inf"), "not_a_float"):
+        with pytest.raises(DatabasePersistenceError):
+            in_memory_db.save_run(
+                {"id": f"run_bad_dict_{bad_val}", "config_name": "bad_cfg"},
+                metrics=[{"metric_name": "retrieval_precision", "value": bad_val}],
+            )
+
+    bad_orm = EvalRun(
+        id="run_bad_orm",
+        timestamp=datetime.now(timezone.utc),
+        config_name="bad_cfg",
+        stage="all",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+    )
+    bad_orm.metrics.append(RunMetric(metric_name="latency_p95", value=float("inf")))
+    with pytest.raises(DatabasePersistenceError):
+        in_memory_db.save_run(bad_orm)
+
+
+@pytest.mark.mocked_integration
+def test_save_run_orm_appends_explicit_metrics_and_questions(in_memory_db: DatabaseManager) -> None:
+    """save_run appends explicit metrics and question_results arguments onto an EvalRun ORM instance."""
+    eval_run = EvalRun(
+        id="run_orm_append",
+        timestamp=datetime.now(timezone.utc),
+        config_name="orm_cfg",
+        stage="all",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+    )
+    eval_run.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.9))
+
+    saved = in_memory_db.save_run(
+        eval_run,
+        question_results=[{"question_id": "q_extra", "precision": 0.9, "recall": 0.8, "f1": 0.85}],
+        metrics=[{"metric_name": "retrieval_recall", "value": 0.8}],
+    )
+
+    metric_names = {m.metric_name for m in saved.metrics}
+    assert metric_names == {"retrieval_precision", "retrieval_recall"}
+    assert [q.question_id for q in saved.question_results] == ["q_extra"]

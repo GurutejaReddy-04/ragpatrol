@@ -509,3 +509,37 @@ def test_faithfulness_scorer_rejects_invalid_weights_and_nan_similarity(monkeypa
 
     with pytest.raises(ScoringError, match="Non-finite embedding similarity"):
         scorer.compute_embedding_similarity("Generated answer", "Retrieved context")
+
+
+@pytest.mark.mocked_integration
+def test_db_sqlite_connect_args_merged_and_pragmas_enabled(tmp_path: Path) -> None:
+    """Verify SQLite DatabaseManager merges timeout, enables WAL/FK/busy_timeout, orders deterministically, and closes."""
+    from datetime import datetime, timezone
+
+    from harness.storage.db import DatabaseManager
+
+    db_file = tmp_path / "subdir" / "test_pragmas.db"
+    db = DatabaseManager(
+        database_url=f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+    try:
+        with db.engine.connect() as conn:
+            journal_mode = conn.exec_driver_sql("PRAGMA journal_mode;").scalar()
+            fk_enabled = conn.exec_driver_sql("PRAGMA foreign_keys;").scalar()
+            busy_timeout = conn.exec_driver_sql("PRAGMA busy_timeout;").scalar()
+        assert str(journal_mode).lower() == "wal"
+        assert fk_enabled == 1
+        assert busy_timeout == 30000
+
+        # Deterministic tie-breaking when two runs share exact timestamp
+        same_ts = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        db.save_run({"id": "run_a", "timestamp": same_ts, "config_name": "c", "stage": "all"})
+        db.save_run({"id": "run_b", "timestamp": same_ts, "config_name": "c", "stage": "all"})
+        hist = db.get_run_history(config_name="c", stage="all", limit=2)
+        assert [r.id for r in hist] == ["run_b", "run_a"]
+    finally:
+        db.close()
+
+    # File can be unlinked cleanly after close() on Windows
+    db_file.unlink()
