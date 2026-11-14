@@ -437,7 +437,9 @@ def test_regression_checker_corrupted_baseline_fails_closed(in_memory_db) -> Non
         failed_queries=0,
     )
     corrupted_baseline.metrics.append(RunMetric(metric_name="latency_p95", value=float("inf")))
-    in_memory_db.save_run(corrupted_baseline)
+    with in_memory_db.get_session() as session:
+        session.add(corrupted_baseline)
+        session.commit()
 
     # Current run
     current_run = EvalRun(

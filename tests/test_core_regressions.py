@@ -543,3 +543,146 @@ def test_db_sqlite_connect_args_merged_and_pragmas_enabled(tmp_path: Path) -> No
 
     # File can be unlinked cleanly after close() on Windows
     db_file.unlink()
+
+
+@pytest.mark.mocked_integration
+def test_regression_checker_enforces_config_floors_single_and_gradual(tmp_path: Path) -> None:
+    """Verify RegressionChecker enforces config.yaml absolute SLA floors on single runs and boiling-frog drops."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.pool import StaticPool
+
+    from harness.config import reset_settings
+    from harness.regression_check import RegressionChecker
+    from harness.storage.db import DatabaseManager
+    from harness.storage.models import EvalRun, RunMetric
+
+    reset_settings()
+    db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    try:
+        t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+        t1 = datetime.now(timezone.utc)
+
+        # Single run violating min_precision (0.65 < 0.70) and max_p95_ms (3000 > 2500) must fail
+        run_1 = EvalRun(
+            id="run_single_bad",
+            timestamp=t0,
+            config_name="single_bad",
+            stage="all",
+            cache_state="warm",
+            total_queries=10,
+            successful_queries=10,
+            failed_queries=0,
+        )
+        run_1.metrics.extend(
+            [
+                RunMetric(metric_name="retrieval_precision", value=0.65),
+                RunMetric(metric_name="latency_p95", value=3000.0),
+            ]
+        )
+        db.save_run(run_1)
+
+        checker = RegressionChecker(db_manager=db)
+        res_single = checker.check(config_name="single_bad", stage="all")
+        assert res_single["passed"] is False
+        assert any(
+            r["metric"] == "retrieval_precision" and r["type"] == "threshold_violation"
+            for r in res_single["regressions"]
+        )
+        assert any(
+            r["metric"] == "latency_p95" and r["type"] == "threshold_violation" for r in res_single["regressions"]
+        )
+
+        # Boiling-frog gradual drop: 0.72 -> 0.69 (delta -0.03 < 0.05 relative limit, but < 0.70 floor)
+        run_prev = EvalRun(
+            id="run_frog_prev",
+            timestamp=t0,
+            config_name="frog",
+            stage="all",
+            cache_state="warm",
+            total_queries=10,
+            successful_queries=10,
+            failed_queries=0,
+        )
+        run_prev.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.72))
+        db.save_run(run_prev)
+
+        run_curr = EvalRun(
+            id="run_frog_curr",
+            timestamp=t1,
+            config_name="frog",
+            stage="all",
+            cache_state="warm",
+            total_queries=10,
+            successful_queries=10,
+            failed_queries=0,
+        )
+        run_curr.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.69))
+        db.save_run(run_curr)
+
+        res_frog = checker.check(config_name="frog", stage="all")
+        assert res_frog["passed"] is False
+        assert any(
+            r["metric"] == "retrieval_precision" and r["type"] == "threshold_violation" for r in res_frog["regressions"]
+        )
+    finally:
+        db.close()
+        reset_settings()
+
+
+@pytest.mark.mocked_integration
+def test_regression_checker_zero_baseline_latency_flags_invalid_baseline() -> None:
+    """Verify prev_lat == 0.0 with positive curr_lat fails closed instead of bypassing."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy.pool import StaticPool
+
+    from harness.regression_check import RegressionChecker
+    from harness.storage.db import DatabaseManager
+    from harness.storage.models import EvalRun, RunMetric
+
+    db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    try:
+        t0 = datetime.now(timezone.utc) - timedelta(hours=1)
+        t1 = datetime.now(timezone.utc)
+
+        r_prev = EvalRun(
+            id="lat_prev",
+            timestamp=t0,
+            config_name="default",
+            stage="all",
+            cache_state="warm",
+            total_queries=5,
+            successful_queries=5,
+            failed_queries=0,
+        )
+        r_prev.metrics.append(RunMetric(metric_name="latency_p95", value=0.0))
+        db.save_run(r_prev)
+
+        r_curr = EvalRun(
+            id="lat_curr",
+            timestamp=t1,
+            config_name="default",
+            stage="all",
+            cache_state="warm",
+            total_queries=5,
+            successful_queries=5,
+            failed_queries=0,
+        )
+        r_curr.metrics.append(RunMetric(metric_name="latency_p95", value=120.0))
+        db.save_run(r_curr)
+
+        checker = RegressionChecker(db_manager=db)
+        res = checker.check(config_name="default", stage="all")
+        assert res["passed"] is False
+        assert any(r["metric"] == "latency_p95" and r["type"] == "invalid_baseline" for r in res["regressions"])
+    finally:
+        db.close()

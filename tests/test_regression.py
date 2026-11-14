@@ -4,10 +4,12 @@ Unit tests for regression detection and quality gating.
 Uses in-memory SQLite with StaticPool for fast, isolated, deterministic testing.
 """
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from sqlalchemy.pool import StaticPool
 
+from harness.exceptions import ConfigValidationError
 from harness.regression_check import RegressionChecker
 from harness.storage.db import DatabaseManager
 from harness.storage.models import EvalRun, RunMetric
@@ -233,7 +235,9 @@ def test_mandatory_metric_missing_fails_closed(in_memory_db: DatabaseManager) ->
 
     assert res["passed"] is False
     assert res["status"] == "missing_required_metric"
-    assert any(r["metric"] == "retrieval_precision" and r["type"] == "missing_required_metric" for r in res["regressions"])
+    assert any(
+        r["metric"] == "retrieval_precision" and r["type"] == "missing_required_metric" for r in res["regressions"]
+    )
 
 
 @pytest.mark.mocked_integration
@@ -261,14 +265,22 @@ def test_explicit_required_metrics_missing_fails_closed(in_memory_db: DatabaseMa
 
 @pytest.mark.mocked_integration
 def test_non_finite_metric_fails_closed(in_memory_db: DatabaseManager) -> None:
-    """Non-finite metrics (NaN / Inf) must immediately fail the quality gate."""
+    """Non-finite metrics (NaN / Inf) in stored runs must immediately fail the quality gate."""
     now = datetime.now(timezone.utc)
-    create_mock_run(
-        in_memory_db,
-        run_id="run_inf",
+    corrupted_run = EvalRun(
+        id="run_inf",
         timestamp=now,
-        metrics_dict={"retrieval_precision": float("inf")},
+        config_name="default",
+        stage="all",
+        cache_state="warm",
+        total_queries=25,
+        successful_queries=25,
+        failed_queries=0,
     )
+    corrupted_run.metrics.append(RunMetric(metric_name="retrieval_precision", value=float("inf")))
+    with in_memory_db.get_session() as session:
+        session.add(corrupted_run)
+        session.commit()
 
     checker = RegressionChecker(db_manager=in_memory_db)
     res = checker.check(config_name="default", stage="all")
@@ -312,3 +324,87 @@ def test_execution_health_query_failure_rate_gate(in_memory_db: DatabaseManager)
     assert res["status"] == "execution_health_failed"
     assert any(r["type"] == "execution_health_failed" for r in res["regressions"])
 
+
+@pytest.mark.mocked_integration
+def test_drop_boundary_float_precision_tolerance(in_memory_db: DatabaseManager) -> None:
+    """Verify exact boundary drop (0.80 -> 0.75) passes via _FLOAT_TOL while 0.80 -> 0.749 fails."""
+    t0 = datetime.now(timezone.utc) - timedelta(hours=2)
+    t1 = datetime.now(timezone.utc) - timedelta(hours=1)
+    t2 = datetime.now(timezone.utc)
+
+    create_mock_run(
+        in_memory_db,
+        run_id="run_base",
+        timestamp=t0,
+        config_name="boundary_cfg",
+        metrics_dict={"retrieval_precision": 0.80},
+    )
+    create_mock_run(
+        in_memory_db,
+        run_id="run_exact_boundary",
+        timestamp=t1,
+        config_name="boundary_cfg",
+        metrics_dict={"retrieval_precision": 0.75},
+    )
+
+    checker = RegressionChecker(db_manager=in_memory_db)
+    res_pass = checker.check(config_name="boundary_cfg", stage="all")
+    assert res_pass["passed"] is True
+    assert res_pass["regressions"] == []
+
+    create_mock_run(
+        in_memory_db,
+        run_id="run_over_boundary",
+        timestamp=t2,
+        config_name="boundary_cfg",
+        metrics_dict={"retrieval_precision": 0.749},
+    )
+    # Compare 0.80 -> 0.749 by using a separate config with t0=0.80 and t1=0.749
+    create_mock_run(
+        in_memory_db,
+        run_id="run_fail_base",
+        timestamp=t0,
+        config_name="boundary_fail_cfg",
+        metrics_dict={"retrieval_precision": 0.80},
+    )
+    create_mock_run(
+        in_memory_db,
+        run_id="run_fail_curr",
+        timestamp=t1,
+        config_name="boundary_fail_cfg",
+        metrics_dict={"retrieval_precision": 0.749},
+    )
+    res_fail = checker.check(config_name="boundary_fail_cfg", stage="all")
+    assert res_fail["passed"] is False
+    assert any(r["metric"] == "retrieval_precision" and r["type"] == "drop" for r in res_fail["regressions"])
+
+
+@pytest.mark.unit
+def test_regression_checker_nan_threshold_raises_config_error(in_memory_db: DatabaseManager) -> None:
+    """Non-finite or invalid thresholds must raise ConfigValidationError at initialization."""
+    for bad_val in (float("nan"), float("inf"), True, "not_a_number"):
+        with pytest.raises(ConfigValidationError):
+            RegressionChecker(
+                db_manager=in_memory_db,
+                thresholds={"retrieval_precision_drop": bad_val},
+            )
+
+
+@pytest.mark.mocked_integration
+def test_regression_checker_context_manager_closes_owned_db(tmp_path) -> None:
+    """RegressionChecker context manager disposes owned DB engine and leaves external DB untouched."""
+    from unittest.mock import MagicMock
+
+    from harness.config import HarnessSettings
+
+    external_db = MagicMock(spec=DatabaseManager)
+    with RegressionChecker(db_manager=external_db) as ext_checker:
+        assert ext_checker.db is external_db
+    external_db.close.assert_not_called()
+
+    settings = HarnessSettings()
+    settings.storage.database_url = f"sqlite:///{(tmp_path / 'checker_owned.db').as_posix()}"
+    with RegressionChecker(settings=settings) as owned_checker:
+        owned_checker.db.engine.dispose = MagicMock(wraps=owned_checker.db.engine.dispose)
+        dispose_spy = owned_checker.db.engine.dispose
+    dispose_spy.assert_called_once()
