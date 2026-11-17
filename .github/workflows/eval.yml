@@ -42,7 +42,7 @@ jobs:
         run: |
           test -f eval_runs.db || cp fixtures/reference_eval_runs.db eval_runs.db
 
-      # 2. Run ground truth validation and 85 non-live tests
+      # 2. Run ground truth validation and non-live test suite
       - name: Validate Ground-Truth Dataset Schema
         run: |
           python testset/validate_testset.py
@@ -55,7 +55,17 @@ jobs:
       - name: Execute End-to-End Evaluation Run
         run: |
           python -m uvicorn stub_app.fake_rag_api:app --host 127.0.0.1 --port 8001 &
-          sleep 2
+          STUB_PID=$!
+          trap "kill $STUB_PID 2>/dev/null || true" EXIT
+          python -c "import time, sys, httpx; deadline = time.time() + 30
+          while time.time() < deadline:
+              try:
+                  if httpx.get('http://127.0.0.1:8001/health', timeout=1.0).status_code == 200:
+                      sys.exit(0)
+              except Exception:
+                  pass
+              time.sleep(0.5)
+          sys.exit(1)"
           python -m harness.runner --adapter stub --base-url http://127.0.0.1:8001 --stage all --cache-mode both --dry-run --output-run-id latest_eval_run_id.txt
 
       # 4. Automated Longitudinal Regression Gate (compares matching warm runs)

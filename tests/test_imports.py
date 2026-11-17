@@ -2,15 +2,15 @@
 Smoke test verifying importability of all RAGPatrol modules and stubs.
 
 Ensures no circular dependencies, syntax errors, or missing pinned requirements
-break the RAGPatrol package from day zero.
+break package imports.
 """
 
 import importlib
 import logging
 import pkgutil
-from typing import Set
 
 import pytest
+import stub_app.fake_rag_api  # noqa: F401
 
 import harness
 import harness.clients
@@ -29,7 +29,6 @@ import harness.scorers.retrieval
 import harness.storage
 import harness.storage.db
 import harness.storage.models
-import stub_app.fake_rag_api
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +46,7 @@ def test_explicit_module_imports() -> None:
         normalize_citebase_response,
         normalize_target_response,
     )
+
     assert RetrievedChunk is not None
     assert RAGResponse is not None
     assert RAGQueryRequest is not None
@@ -57,10 +57,12 @@ def test_explicit_module_imports() -> None:
 
     # Client
     from harness.clients.rag_client import RAGClient
+
     assert RAGClient is not None
 
     # Config
     from harness.config import HarnessSettings, get_settings
+
     settings = get_settings()
     assert isinstance(settings, HarnessSettings)
 
@@ -73,42 +75,48 @@ def test_explicit_module_imports() -> None:
         RAGResponseError,
         RAGTimeoutError,
     )
+
     assert issubclass(ConfigValidationError, HarnessError)
     assert issubclass(RAGConnectionError, RAGClientError)
     assert issubclass(RAGTimeoutError, RAGClientError)
     assert issubclass(RAGResponseError, RAGClientError)
 
     # Scorers
-    from harness.scorers.retrieval import RetrievalResult, RetrievalScorer
     from harness.scorers.faithfulness import FaithfulnessResult, FaithfulnessScorer
-    from harness.scorers.latency import LatencyResult, LatencyProfiler
+    from harness.scorers.latency import LatencyProfile, LatencyProfiler
+    from harness.scorers.retrieval import RetrievalResult, RetrievalScorer
+
     assert RetrievalScorer is not None
     assert RetrievalResult is not None
     assert FaithfulnessScorer is not None
     assert FaithfulnessResult is not None
     assert LatencyProfiler is not None
-    assert LatencyResult is not None
+    assert LatencyProfile is not None
 
     # Storage
-    from harness.storage.models import EvalRun, QuestionResult, RunMetric
     from harness.storage.db import DatabaseManager
+    from harness.storage.models import EvalRun, QuestionResult, RunMetric
+
     assert EvalRun is not None
     assert RunMetric is not None
     assert QuestionResult is not None
     assert DatabaseManager is not None
 
     # Reporting
-    from harness.reporting.markdown_report import MarkdownReportGenerator
     from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+
     assert MarkdownReportGenerator is not None
     assert HTMLReportGenerator is not None
 
     # Runner
     from harness.runner import EvaluationRunner
+
     assert EvaluationRunner is not None
 
     # Stub API
     from stub_app.fake_rag_api import app as stub_app_instance
+
     assert stub_app_instance is not None
 
     logger.info("All explicit module imports and symbol assertions passed.")
@@ -117,7 +125,7 @@ def test_explicit_module_imports() -> None:
 @pytest.mark.unit
 def test_walk_packages_imports() -> None:
     """Recursively discover and import all modules under the harness package namespace."""
-    discovered: Set[str] = set()
+    discovered: set[str] = set()
 
     for _, module_name, _ in pkgutil.walk_packages(
         path=harness.__path__,
