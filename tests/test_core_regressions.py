@@ -686,3 +686,877 @@ def test_regression_checker_zero_baseline_latency_flags_invalid_baseline() -> No
         assert any(r["metric"] == "latency_p95" and r["type"] == "invalid_baseline" for r in res["regressions"])
     finally:
         db.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_and_regression_check_share_database_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify runner and regression_check both honor DATABASE_URL via get_settings()."""
+    import sys
+
+    import httpx
+
+    from harness import regression_check, runner
+    from harness.config import reset_settings
+
+    shared_db = tmp_path / "shared_eval.db"
+    testset_file = tmp_path / "ts.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "What is asyncio?",
+                    "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{shared_db.as_posix()}")
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    reset_settings()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Asyncio runs coroutines.",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio event loop."}],
+                "response_time_ms": 15.0,
+            },
+        )
+
+    mock_http = httpx.Client(base_url="http://mock-stub:8001", transport=httpx.MockTransport(handler))
+    orig_client_cls = runner.RAGClient
+
+    def patched_rag_client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["http_client"] = mock_http
+        return orig_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "RAGClient", patched_rag_client)
+    run_id_file = tmp_path / "run_id.txt"
+
+    try:
+        # 1. --stage retrieval without JUDGE_API_KEY must succeed and write to shared_db
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "harness.runner",
+                "--adapter",
+                "stub",
+                "--base-url",
+                "http://mock-stub:8001",
+                "--stage",
+                "retrieval",
+                "--cache-mode",
+                "warm",
+                "--testset",
+                str(testset_file),
+                "--report",
+                "none",
+                "--output-run-id",
+                str(run_id_file),
+            ],
+        )
+        with pytest.raises(SystemExit) as run_exc:
+            runner.main()
+        assert run_exc.value.code == 0
+        recorded_run_id = run_id_file.read_text(encoding="utf-8").strip()
+
+        # 2. regression_check must find recorded_run_id in shared_db (not sqlite:///eval_runs.db)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "harness.regression_check",
+                "--config",
+                "default",
+                "--stage",
+                "retrieval",
+                "--cache-state",
+                "warm",
+                "--run-id",
+                recorded_run_id,
+                "--require-run-id",
+            ],
+        )
+        with pytest.raises(SystemExit) as gate_exc:
+            regression_check.main()
+        assert gate_exc.value.code == 0
+    finally:
+        mock_http.close()
+        reset_settings()
+
+
+@pytest.mark.mocked_integration
+def test_runner_cli_exits_1_when_all_queries_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify runner.main() exits with code 1 when successful_queries == 0."""
+    import sys
+
+    import httpx
+
+    from harness import runner
+    from harness.config import reset_settings
+
+    db_file = tmp_path / "fail_exit.db"
+    testset_file = tmp_path / "ts.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "Will fail?",
+                    "ground_truth_chunk_ids": ["doc_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    reset_settings()
+
+    mock_http = httpx.Client(
+        base_url="http://mock-stub:8001",
+        transport=httpx.MockTransport(lambda _req: httpx.Response(500, text="Server Error")),
+    )
+    orig_client_cls = runner.RAGClient
+
+    def patched_rag_client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["http_client"] = mock_http
+        return orig_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "RAGClient", patched_rag_client)
+
+    try:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "harness.runner",
+                "--adapter",
+                "stub",
+                "--base-url",
+                "http://mock-stub:8001",
+                "--stage",
+                "retrieval",
+                "--cache-mode",
+                "warm",
+                "--testset",
+                str(testset_file),
+                "--report",
+                "none",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc:
+            runner.main()
+        assert exc.value.code == 1
+
+        # Confirm the run actually executed and persisted 1 failed query (did not fail early on env validation)
+        from harness.storage.db import DatabaseManager
+
+        with DatabaseManager(database_url=f"sqlite:///{db_file.as_posix()}") as check_db:
+            latest = check_db.get_latest_run(config_name="default", stage="retrieval")
+            assert latest is not None
+            assert latest.successful_queries == 0
+            assert latest.failed_queries == 1
+    finally:
+        mock_http.close()
+        reset_settings()
+
+
+@pytest.mark.mocked_integration
+def test_runner_comparison_preserves_adapter_retries_closes_and_restores(tmp_path: Path) -> None:
+    """Verify run_comparison preserves adapter/max_retries, injects default_payload, closes temp clients, and restores self.client."""
+    import json
+
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.config import HarnessSettings, NamedConfig
+    from harness.runner import EvaluationRunner
+    from harness.storage.db import DatabaseManager
+
+    testset_file = tmp_path / "comp_ts.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "What is asyncio?",
+                    "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = HarnessSettings()
+    settings.target_api.max_retries = 4
+    settings.target_api.retry_backoff_factor = 1.8
+    settings.configs = {
+        "reranker_on": NamedConfig(base_url="http://cfg-a:8000", env_overrides={"ENABLE_RERANKER": "true"}),
+        "reranker_off": NamedConfig(base_url="http://cfg-b:8000", env_overrides={"ENABLE_RERANKER": "false"}),
+    }
+
+    created_clients: list[object] = []
+    seen_payloads: list[dict[str, object]] = []
+
+    from harness import runner as runner_mod
+
+    orig_rag_client = runner_mod.RAGClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Asyncio answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio text"}],
+                "response_time_ms": 10.0,
+            },
+        )
+
+    def tracking_client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        mock_http = httpx.Client(base_url=kwargs.get("base_url", "http://x"), transport=httpx.MockTransport(handler))
+        kwargs["http_client"] = mock_http
+        inst = orig_rag_client(*args, **kwargs)
+        orig_close = inst.close
+        inst._closed_flag = False  # type: ignore[attr-defined]
+
+        def wrapped_close() -> None:
+            inst._closed_flag = True  # type: ignore[attr-defined]
+            mock_http.close()
+            orig_close()
+
+        inst.close = wrapped_close  # type: ignore[method-assign]
+        created_clients.append(inst)
+        return inst
+
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://initial:8000", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    orig_runner_client = runner_obj.client
+
+    with mock.patch.object(runner_mod, "RAGClient", side_effect=tracking_client):
+        report = runner_obj.run_comparison(
+            "reranker_on",
+            "reranker_off",
+            stage="retrieval",
+            dry_run=True,
+            testset_path=str(testset_file),
+        )
+
+    try:
+        assert report["status"] == "success"
+        assert runner_obj.client is orig_runner_client
+        assert len(created_clients) == 2
+        for cl in created_clients:
+            assert cl.adapter == "stub"  # type: ignore[attr-defined]
+            assert cl.max_retries == 4  # type: ignore[attr-defined]
+            assert cl._closed_flag is True  # type: ignore[attr-defined]
+        assert [p.get("enable_rerank") for p in seen_payloads] == [True, False]
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_parallel_faithfulness_preserves_order() -> None:
+    """Verify ThreadPoolExecutor faithfulness scoring preserves question ordering and executes concurrently."""
+    import threading
+    import time
+
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.config import HarnessSettings
+    from harness.runner import EvaluationRunner
+    from harness.scorers.faithfulness import FaithfulnessResult
+    from harness.storage.db import DatabaseManager
+
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Passage body"}],
+                "response_time_ms": 5.0,
+            },
+        )
+
+    runner_obj.client._client.close()
+    runner_obj.client._client = httpx.Client(base_url="http://mock:8001", transport=httpx.MockTransport(handler))
+
+    seen_threads: set[int] = set()
+    thread_lock = threading.Lock()
+
+    def slow_score(question: str, answer: str, contexts: list[str], dry_run: bool = False) -> FaithfulnessResult:
+        with thread_lock:
+            seen_threads.add(threading.get_ident())
+        # Reverse sleep by question index to ensure out-of-order completion still preserves order
+        idx = int(question.split("_")[1])
+        time.sleep(0.05 * (5 - idx))
+        return FaithfulnessResult(
+            faithfulness_score=0.1 * idx,
+            embedding_similarity=0.8,
+            llm_judge_score=4.0,
+            is_hallucination=False,
+            judge_reasoning=f"reason_{idx}",
+        )
+
+    runner_obj.faithfulness_scorer.score = slow_score  # type: ignore[method-assign]
+    questions = [
+        {
+            "id": f"q_{i}",
+            "category": "easy",
+            "question": f"question_{i}",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        }
+        for i in range(1, 5)
+    ]
+
+    try:
+        res = runner_obj.execute_pass(questions=questions, stage="all", cache_state="warm", dry_run=True)
+        assert [s.id for s in res.question_summaries] == ["q_1", "q_2", "q_3", "q_4"]
+        assert [s.judge_reasoning for s in res.question_summaries] == ["reason_1", "reason_2", "reason_3", "reason_4"]
+        assert len(seen_threads) >= 2
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_phase2_faithfulness_exception_isolation_preserves_phase1_and_persists() -> None:
+    """Phase 2 scorer exceptions must isolate per query, preserve Phase 1 retrieval/latency, and persist cleanly."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.runner import EvaluationRunner
+    from harness.scorers.faithfulness import FaithfulnessResult
+    from harness.storage.db import DatabaseManager
+
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Asyncio answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio passage"}],
+                "response_time_ms": 15.0,
+            },
+        )
+
+    runner_obj.client._client.close()
+    runner_obj.client._client = httpx.Client(base_url="http://mock:8001", transport=httpx.MockTransport(handler))
+
+    def flaky_score(question: str, answer: str, contexts: list[str], dry_run: bool = False) -> FaithfulnessResult:
+        if "explode" in question:
+            raise RuntimeError("Transient embedding failure")
+        return FaithfulnessResult(
+            faithfulness_score=0.88,
+            embedding_similarity=0.82,
+            llm_judge_score=4.5,
+            is_hallucination=False,
+            judge_reasoning="Grounded",
+            judge_evaluated=True,
+        )
+
+    runner_obj.faithfulness_scorer.score = flaky_score  # type: ignore[method-assign]
+    questions = [
+        {
+            "id": "q_fail_faith",
+            "category": "easy",
+            "question": "Please explode in phase 2",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        },
+        {
+            "id": "q_ok_faith",
+            "category": "easy",
+            "question": "Normal question",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        },
+    ]
+
+    try:
+        res = runner_obj.execute_pass(
+            questions=questions,
+            stage="all",
+            cache_state="warm",
+            dry_run=True,
+            strict_persistence=True,
+        )
+        assert res.total_queries == 2
+        assert res.successful_queries == 2
+        assert res.failed_queries == 0
+        assert res.mean_precision == 1.0
+        assert res.mean_recall == 1.0
+        assert res.latency_profile.p50_ms == 15.0
+        assert res.faithfulness_evaluated_queries == 1
+        assert res.mean_faithfulness == pytest.approx(0.88, abs=1e-4)
+
+        s0, s1 = res.question_summaries
+        assert s0.status == "success"
+        assert s0.precision == 1.0
+        assert s0.faithfulness_evaluated is False
+        assert s0.judge_evaluated is False
+        assert "Transient embedding failure" in s0.judge_reasoning
+        assert "Transient embedding failure" in (s0.error_message or "")
+
+        assert s1.faithfulness_evaluated is True
+        assert s1.judge_evaluated is True
+
+        persisted = runner_obj.db.get_run_by_id(res.run_id)
+        assert persisted is not None
+        cov = next(m.value for m in persisted.metrics if m.metric_name == "faithfulness_coverage")
+        assert cov == pytest.approx(0.5, abs=1e-4)
+
+        # Also cover single-task Phase 2 branch (len(faith_tasks) == 1)
+        single_res = runner_obj.execute_pass(
+            questions=[questions[0]],
+            stage="all",
+            cache_state="warm",
+            dry_run=True,
+            strict_persistence=True,
+        )
+        assert single_res.successful_queries == 1
+        assert single_res.mean_precision == 1.0
+        assert single_res.faithfulness_evaluated_queries == 0
+        assert runner_obj.db.get_run_by_id(single_res.run_id) is not None
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_excludes_failed_judge_from_mean_llm_judge_score() -> None:
+    """Failed judge evaluations (judge_ok=False) must be excluded from mean_llm_judge_score."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.runner import EvaluationRunner
+    from harness.scorers.faithfulness import JudgeCallResult
+    from harness.storage.db import DatabaseManager
+
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Grounded answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio passage"}],
+                "response_time_ms": 10.0,
+            },
+        )
+
+    runner_obj.client._client.close()
+    runner_obj.client._client = httpx.Client(base_url="http://mock:8001", transport=httpx.MockTransport(handler))
+    runner_obj.faithfulness_scorer.compute_embedding_similarity = mock.MagicMock(return_value=(0.9, 1.0))  # type: ignore[method-assign]
+
+    def judge_side_effect(question: str, context_text: str, answer: str) -> JudgeCallResult:
+        if "q1" in question:
+            return JudgeCallResult(5.0, "Fully supported", [], 5.0, "{}", True)
+        return JudgeCallResult(3.0, "Judge unavailable", [], 5.0, None, False)
+
+    runner_obj.faithfulness_scorer.call_llm_judge = judge_side_effect  # type: ignore[method-assign]
+
+    questions = [
+        {
+            "id": "q1",
+            "category": "cat_a",
+            "question": "q1 test",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        },
+        {
+            "id": "q2",
+            "category": "cat_a",
+            "question": "q2 test",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        },
+    ]
+
+    try:
+        res = runner_obj.execute_pass(questions=questions, stage="all", cache_state="warm", dry_run=False)
+        assert res.faithfulness_evaluated_queries == 2
+        assert res.question_summaries[0].judge_evaluated is True
+        assert res.question_summaries[1].judge_evaluated is False
+        # Must average ONLY q1's 5.0 (not (5.0 + 3.0) / 2 = 4.0)
+        assert res.mean_llm_judge_score == 5.0
+        assert res.category_metrics["cat_a"]["llm_judge_score"] == 5.0
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_execute_pass_handles_null_yaml_fields() -> None:
+    """execute_pass gracefully handles null YAML fields in question items."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.runner import EvaluationRunner
+    from harness.storage.db import DatabaseManager
+
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Passage"}],
+                "response_time_ms": 8.0,
+            },
+        )
+
+    runner_obj.client._client.close()
+    runner_obj.client._client = httpx.Client(base_url="http://mock:8001", transport=httpx.MockTransport(handler))
+
+    questions = [
+        {
+            "id": None,
+            "category": None,
+            "question": "Null fields test?",
+            "ground_truth_chunk_ids": None,
+            "metadata": None,
+        },
+        {
+            "id": "q_meta_null_coll",
+            "category": "easy",
+            "question": "Null collection_names test?",
+            "ground_truth_chunk_ids": [],
+            "metadata": {"collection_names": None},
+        },
+    ]
+
+    try:
+        res = runner_obj.execute_pass(questions=questions, stage="retrieval", cache_state="warm", dry_run=True)
+        assert res.successful_queries == 2
+        assert res.question_summaries[0].id == "q01"
+        assert res.question_summaries[0].category == "general"
+        assert res.question_summaries[0].ground_truth_chunk_ids == []
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_comparison_unknown_config_raises_and_cold_flushes_cache(tmp_path: Path) -> None:
+    """run_comparison raises ConfigValidationError on unknown configs and flushes cache only in cold mode."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness import runner as runner_mod
+    from harness.config import NamedConfig
+    from harness.exceptions import ConfigValidationError
+    from harness.runner import EvaluationRunner
+    from harness.storage.db import DatabaseManager
+
+    testset_file = tmp_path / "comp_cold.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "What is asyncio?",
+                    "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = HarnessSettings()
+    settings.target_api.cache_flush_endpoint = "/admin/cache/flush"
+    settings.configs = {
+        "reranker_on": NamedConfig(base_url="http://cfg-a:8000"),
+        "reranker_off": NamedConfig(base_url="http://cfg-b:8000"),
+    }
+
+    flush_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/admin/cache/flush":
+            flush_calls.append(str(request.url))
+            return httpx.Response(200, json={"flushed": True})
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Asyncio answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio text"}],
+                "response_time_ms": 10.0,
+            },
+        )
+
+    orig_rag_client = runner_mod.RAGClient
+
+    def mock_client_factory(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["http_client"] = httpx.Client(
+            base_url=kwargs.get("base_url", "http://x"),
+            transport=httpx.MockTransport(handler),
+        )
+        return orig_rag_client(*args, **kwargs)
+
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://initial:8000", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    try:
+        with pytest.raises(ConfigValidationError, match="Unknown comparison configuration"):
+            runner_obj.run_comparison(
+                "missing_cfg",
+                "reranker_off",
+                stage="retrieval",
+                dry_run=True,
+                testset_path=str(testset_file),
+            )
+
+        with mock.patch.object(runner_mod, "RAGClient", side_effect=mock_client_factory):
+            runner_obj.run_comparison(
+                "reranker_on",
+                "reranker_off",
+                stage="retrieval",
+                dry_run=True,
+                cache_mode="cold",
+                testset_path=str(testset_file),
+            )
+        assert len(flush_calls) == 2
+
+        flush_calls.clear()
+        with mock.patch.object(runner_mod, "RAGClient", side_effect=mock_client_factory):
+            runner_obj.run_comparison(
+                "reranker_on",
+                "reranker_off",
+                stage="retrieval",
+                dry_run=True,
+                cache_mode="warm",
+                testset_path=str(testset_file),
+            )
+        assert flush_calls == []
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_comparison_preserves_requested_auto_adapter_across_configs(tmp_path: Path) -> None:
+    """EvaluationRunner initialized with adapter='auto' on port 8001 must not force 'stub' onto CiteBase configs."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness import runner as runner_mod
+    from harness.config import NamedConfig
+    from harness.runner import EvaluationRunner
+    from harness.storage.db import DatabaseManager
+
+    testset_file = tmp_path / "comp_auto.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "What is asyncio?",
+                    "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = HarnessSettings()
+    settings.configs = {
+        "citebase_cfg": NamedConfig(base_url="http://citebase-svc:8000"),
+        "stub_cfg": NamedConfig(base_url="http://stub-svc:8001"),
+    }
+
+    created_adapters: list[tuple[str, str, str]] = []
+    orig_rag_client = runner_mod.RAGClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.port == 8001:
+            return httpx.Response(
+                200,
+                json={
+                    "answer_text": "Stub answer",
+                    "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio text"}],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "answer": "CiteBase answer",
+                "sources": [
+                    {"source": "asyncio_guide.pdf", "page": 1, "collection_name": "asyncio_guide", "score": 0.9}
+                ],
+            },
+        )
+
+    def tracking_client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["http_client"] = httpx.Client(
+            base_url=kwargs.get("base_url", "http://x"), transport=httpx.MockTransport(handler)
+        )
+        inst = orig_rag_client(*args, **kwargs)
+        created_adapters.append((inst.base_url, inst.requested_adapter, inst.adapter))
+        return inst
+
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://localhost:8001", adapter="auto")
+    assert runner_obj.client.requested_adapter == "auto"
+    assert runner_obj.client.adapter == "stub"
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    with mock.patch.object(runner_mod, "RAGClient", side_effect=tracking_client):
+        report = runner_obj.run_comparison(
+            "citebase_cfg",
+            "stub_cfg",
+            stage="retrieval",
+            dry_run=True,
+            testset_path=str(testset_file),
+        )
+
+    try:
+        assert report["status"] == "success"
+        assert created_adapters == [
+            ("http://citebase-svc:8000", "auto", "auto"),
+            ("http://stub-svc:8001", "auto", "stub"),
+        ]
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.mocked_integration
+def test_runner_cli_stage_faithfulness_exits_1_on_phase2_total_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """runner.main() must exit 1 when --stage faithfulness ends with 0% evaluated faithfulness coverage."""
+    import sys
+
+    import httpx
+
+    from harness import runner
+    from harness.config import reset_settings
+
+    db_file = tmp_path / "faith_crash.db"
+    testset_file = tmp_path / "ts.yaml"
+    testset_file.write_text(
+        yaml.safe_dump(
+            [
+                {
+                    "id": "q1",
+                    "category": "easy",
+                    "question": "Explodes in Phase 2?",
+                    "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("JUDGE_API_KEY", "dummy-judge-key")
+    reset_settings()
+
+    mock_http = httpx.Client(
+        base_url="http://mock-stub:8001",
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "answer_text": "Ok",
+                    "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Passage text"}],
+                    "response_time_ms": 10.0,
+                },
+            )
+        ),
+    )
+    orig_client_cls = runner.RAGClient
+
+    def patched_rag_client(*args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["http_client"] = mock_http
+        return orig_client_cls(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "RAGClient", patched_rag_client)
+    monkeypatch.setattr(
+        "harness.scorers.faithfulness.FaithfulnessScorer.score",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("Total embedding crash")),
+    )
+
+    try:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "harness.runner",
+                "--adapter",
+                "stub",
+                "--base-url",
+                "http://mock-stub:8001",
+                "--stage",
+                "faithfulness",
+                "--cache-mode",
+                "warm",
+                "--testset",
+                str(testset_file),
+                "--report",
+                "none",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc:
+            runner.main()
+        assert exc.value.code == 1
+    finally:
+        mock_http.close()
+        reset_settings()

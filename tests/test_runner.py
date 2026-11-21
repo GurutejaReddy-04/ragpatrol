@@ -4,14 +4,15 @@ Unit tests for RAGPatrol EvaluationRunner and orchestration in harness/runner.py
 
 import os
 from pathlib import Path
+
 import httpx
 import pytest
 import yaml
 from sqlalchemy.pool import StaticPool
 
-from harness.config import HarnessSettings
+from harness.config import HarnessSettings, NamedConfig
 from harness.exceptions import ConfigValidationError
-from harness.runner import EvaluationRunner, apply_env_overrides, get_git_commit_sha
+from harness.runner import EvaluationRunner, get_git_commit_sha
 from harness.storage.db import DatabaseManager
 
 
@@ -30,9 +31,7 @@ def mock_runner(tmp_path):
                 200,
                 json={
                     "answer_text": "Python asyncio provides cooperative multitasking via an event loop.",
-                    "sources": [
-                        {"doc": "asyncio_guide", "page": 1, "content": "Asyncio uses async def and await."}
-                    ],
+                    "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio uses async def and await."}],
                     "response_time_ms": 42.5,
                 },
             )
@@ -55,21 +54,16 @@ def mock_runner(tmp_path):
 
 
 @pytest.mark.mocked_integration
-def test_apply_env_overrides_context_manager():
-    """Verify apply_env_overrides sets and safely restores environment variables."""
-    var_name = "TEST_HARNESS_VAR_OVERRIDE_123"
-    os.environ[var_name] = "original"
-
-    with apply_env_overrides({var_name: "temporary"}):
-        assert os.environ[var_name] == "temporary"
-
-    assert os.environ[var_name] == "original"
-    del os.environ[var_name]
-
-    # Test setting a previously unset variable
-    with apply_env_overrides({"NEW_HARNESS_VAR_456": "created"}):
-        assert os.environ["NEW_HARNESS_VAR_456"] == "created"
-    assert "NEW_HARNESS_VAR_456" not in os.environ
+def test_named_config_query_payload_does_not_mutate_os_environ():
+    """Verify NamedConfig translates parameters into client payloads without mutating os.environ."""
+    before_env = dict(os.environ)
+    cfg = NamedConfig(
+        base_url="http://mock-target:8000",
+        env_overrides={"ENABLE_RERANKER": "true", "WEB_SEARCH_FALLBACK_THRESHOLD": "0.4"},
+    )
+    payload = cfg.to_query_payload()
+    assert payload == {"enable_rerank": True, "web_search_threshold": 0.4}
+    assert dict(os.environ) == before_env
 
 
 @pytest.mark.mocked_integration
@@ -100,7 +94,7 @@ def test_load_testset_missing_file_raises(mock_runner):
 
 @pytest.mark.mocked_integration
 def test_load_testset_invalid_yaml_raises(mock_runner, tmp_path):
-    """Verify corrupted YAML raises ConfigValidationError."""
+    """Corrupted YAML raises ConfigValidationError instead of exposing a raw parser trace."""
     corrupt_file = tmp_path / "corrupt.yaml"
     with open(corrupt_file, "w", encoding="utf-8") as f:
         f.write("this: is: invalid: [yaml: broken")
