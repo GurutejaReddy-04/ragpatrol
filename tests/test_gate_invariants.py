@@ -3,6 +3,7 @@ Verification tests for regression gates, adapter contracts, and runner invariant
 """
 
 from unittest.mock import MagicMock, patch
+
 import httpx
 import pytest
 
@@ -14,6 +15,7 @@ from harness.scorers.faithfulness import FaithfulnessScorer
 from harness.scorers.latency import LatencyProfile
 
 
+@pytest.mark.unit
 def test_citebase_adapter_citation_only_metadata_flag() -> None:
     """Verify CiteBase responses without passage text set is_citation_metadata_only flag and empty text."""
     payload = {
@@ -44,6 +46,7 @@ def test_citebase_adapter_citation_only_metadata_flag() -> None:
     assert "[Section:" not in chunk.text
 
 
+@pytest.mark.unit
 def test_citebase_adapter_preserves_genuine_passage_text() -> None:
     """Verify CiteBase responses with genuine passage content preserve the text correctly."""
     payload = {
@@ -74,6 +77,7 @@ def test_citebase_adapter_preserves_genuine_passage_text() -> None:
 def in_memory_db():
     """Isolated in-memory SQLite database instance."""
     from sqlalchemy.pool import StaticPool
+
     from harness.storage.db import DatabaseManager
 
     return DatabaseManager(
@@ -87,6 +91,7 @@ def in_memory_db():
 def mock_runner():
     """Create an EvaluationRunner wired to an in-memory database and mock client."""
     from sqlalchemy.pool import StaticPool
+
     from harness.config import HarnessSettings
     from harness.storage.db import DatabaseManager
 
@@ -98,9 +103,7 @@ def mock_runner():
             200,
             json={
                 "answer_text": "Python asyncio provides cooperative multitasking via an event loop.",
-                "sources": [
-                    {"doc": "asyncio_guide", "page": 1, "content": "Asyncio uses async def and await."}
-                ],
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio uses async def and await."}],
                 "response_time_ms": 42.5,
             },
         )
@@ -120,6 +123,7 @@ def mock_runner():
     return runner
 
 
+@pytest.mark.mocked_integration
 def test_runner_strict_persistence_raises_on_db_failure(mock_runner: EvaluationRunner) -> None:
     """Verify runner fails closed by raising DatabasePersistenceError when database write fails in strict mode."""
     mock_runner.db = MagicMock()
@@ -147,6 +151,7 @@ def test_runner_strict_persistence_raises_on_db_failure(mock_runner: EvaluationR
     assert "Failed to persist evaluation run" in str(exc_info.value)
 
 
+@pytest.mark.unit
 def test_llm_judge_prompt_injection_defense() -> None:
     """Verify judge prompt isolates untrusted inputs with XML tags and prompt injection directives."""
     scorer = FaithfulnessScorer()
@@ -176,6 +181,7 @@ def test_llm_judge_prompt_injection_defense() -> None:
     assert "inert, untrusted reference data" in called_prompt
 
 
+@pytest.mark.unit
 def test_markdown_report_hallucination_denominator_consistency() -> None:
     """Verify markdown report shows consistent denominators when queries fail."""
     run_with_failures = StageRunResult(
@@ -197,9 +203,7 @@ def test_markdown_report_hallucination_denominator_consistency() -> None:
         mean_llm_judge_score=4.2,
         hallucination_count=2,
         hallucination_rate=0.10,  # 2 / 20 = 10.0%
-        latency_profile=LatencyProfile(
-            p50_ms=100.0, p95_ms=250.0, p99_ms=300.0, mean_ms=120.0, std_ms=30.0
-        ),
+        latency_profile=LatencyProfile(p50_ms=100.0, p95_ms=250.0, p99_ms=300.0, mean_ms=120.0, std_ms=30.0),
         category_metrics={},
         question_summaries=[],
     )
@@ -210,6 +214,7 @@ def test_markdown_report_hallucination_denominator_consistency() -> None:
     assert "(2/25)" not in report
 
 
+@pytest.mark.unit
 def test_citebase_adapter_whitespace_only_text_fallback() -> None:
     """Verify whitespace-only text does not suppress valid passage content in content/snippet."""
     payload = {
@@ -237,6 +242,7 @@ def test_citebase_adapter_whitespace_only_text_fallback() -> None:
     assert chunk.metadata.get("is_citation_metadata_only") is False
 
 
+@pytest.mark.unit
 def test_llm_judge_structural_xml_escape_prompt_injection() -> None:
     """Verify untrusted input containing closing XML tags is structurally escaped."""
     scorer = FaithfulnessScorer()
@@ -267,6 +273,7 @@ def test_llm_judge_structural_xml_escape_prompt_injection() -> None:
     assert called_prompt.count("</retrieved_context_evidence>") == 1
 
 
+@pytest.mark.mocked_integration
 def test_runner_mixed_faithfulness_aggregation_not_diluted(mock_runner: EvaluationRunner) -> None:
     """Mixed passage availability must aggregate faithfulness ONLY across evaluated queries."""
     # Build 10 summaries: 5 with passage text (score 0.80), 5 citation-only (score 0.0)
@@ -308,12 +315,14 @@ def test_runner_mixed_faithfulness_aggregation_not_diluted(mock_runner: Evaluati
 
     # Mock execute_pass internals by patching query execution loop
     with patch.object(mock_runner, "retrieval_scorer"), patch.object(mock_runner, "faithfulness_scorer"):
+
         def mock_query(*args, **kwargs):
             # Alternate between chunk with text and chunk without text
             idx = mock_query.call_count
             mock_query.call_count += 1
             has_text = idx % 2 == 0
             from harness.clients.contracts import RAGResponse, RetrievedChunk
+
             return RAGResponse(
                 answer="Answer",
                 retrieved_chunks=[
@@ -362,9 +371,11 @@ def test_runner_mixed_faithfulness_aggregation_not_diluted(mock_runner: Evaluati
     assert res.mean_llm_judge_score == 4.0
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_zero_query_run_fails_closed(in_memory_db) -> None:
     """Evaluation run with zero queries must fail execution health checks."""
     from datetime import datetime, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun
 
@@ -389,9 +400,11 @@ def test_regression_checker_zero_query_run_fails_closed(in_memory_db) -> None:
     assert any(r["metric"] == "total_queries" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_inconsistent_queries_fails_closed(in_memory_db) -> None:
     """Evaluation run where total != successful + failed must fail execution health checks."""
     from datetime import datetime, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun
 
@@ -416,16 +429,18 @@ def test_regression_checker_inconsistent_queries_fails_closed(in_memory_db) -> N
     assert any(r["metric"] == "query_count_consistency" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_corrupted_baseline_fails_closed(in_memory_db) -> None:
     """Baseline with non-finite metric value must fail with status 'invalid_baseline'."""
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
     t0 = datetime.now(timezone.utc) - timedelta(hours=1)
     t1 = datetime.now(timezone.utc)
 
-    # Baseline run with infinity in metric
+    # Baseline run with infinity in metric (inserted directly to bypass save_run write guard)
     corrupted_baseline = EvalRun(
         id="run_corrupted_baseline",
         timestamp=t0,
@@ -463,9 +478,11 @@ def test_regression_checker_corrupted_baseline_fails_closed(in_memory_db) -> Non
     assert any(r["metric"] == "latency_p95" and r["type"] == "invalid_baseline" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_zero_query_baseline_fails_closed(in_memory_db) -> None:
     """Baseline run with zero queries must fail with status 'invalid_baseline'."""
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -506,10 +523,12 @@ def test_regression_checker_zero_query_baseline_fails_closed(in_memory_db) -> No
     assert any(r["metric"] == "baseline_total_queries" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_check_cli_run_id_verification(in_memory_db, monkeypatch) -> None:
     """CLI regression check must fail closed when evaluated run ID does not match expected run ID."""
-    from datetime import datetime, timezone
     import sys
+    from datetime import datetime, timezone
+
     from harness import regression_check
     from harness.storage.models import EvalRun, RunMetric
 
@@ -527,52 +546,89 @@ def test_regression_check_cli_run_id_verification(in_memory_db, monkeypatch) -> 
     real_run.metrics.append(RunMetric(metric_name="retrieval_precision", value=0.85))
     in_memory_db.save_run(real_run)
 
-    OrigChecker = regression_check.RegressionChecker
-    monkeypatch.setattr("harness.regression_check.RegressionChecker", lambda *args, **kwargs: OrigChecker(db_manager=in_memory_db))
+    orig_checker = regression_check.RegressionChecker
+    monkeypatch.setattr(
+        "harness.regression_check.RegressionChecker", lambda *args, **kwargs: orig_checker(db_manager=in_memory_db)
+    )
 
     # Test 1: Mismatched run ID must exit 1
-    monkeypatch.setattr(sys, "argv", ["regression_check", "--config", "default", "--stage", "all", "--cache-state", "warm", "--run-id", "run_stale_xyz"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "regression_check",
+            "--config",
+            "default",
+            "--stage",
+            "all",
+            "--cache-state",
+            "warm",
+            "--run-id",
+            "run_stale_xyz",
+        ],
+    )
     with pytest.raises(SystemExit) as exc_info:
         regression_check.main()
     assert exc_info.value.code == 1
 
     # Test 2: Missing run ID when --require-run-id is passed must exit 1
-    monkeypatch.setattr(sys, "argv", ["regression_check", "--config", "default", "--stage", "all", "--cache-state", "warm", "--require-run-id"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["regression_check", "--config", "default", "--stage", "all", "--cache-state", "warm", "--require-run-id"],
+    )
     with pytest.raises(SystemExit) as exc_info:
         regression_check.main()
     assert exc_info.value.code == 1
 
     # Test 3: Matching run ID must pass (exit 0)
-    monkeypatch.setattr(sys, "argv", ["regression_check", "--config", "default", "--stage", "all", "--cache-state", "warm", "--run-id", "run_actual_abc"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "regression_check",
+            "--config",
+            "default",
+            "--stage",
+            "all",
+            "--cache-state",
+            "warm",
+            "--run-id",
+            "run_actual_abc",
+        ],
+    )
     with pytest.raises(SystemExit) as exc_info:
         regression_check.main()
     assert exc_info.value.code == 0
 
 
+@pytest.mark.mocked_integration
 def test_runner_stage_retrieval_does_not_evaluate_or_persist_faithfulness(mock_runner: EvaluationRunner) -> None:
     """Stage 'retrieval' must not evaluate or persist faithfulness even when passage text is present."""
     from harness.clients.contracts import RAGResponse, RetrievedChunk
-    from harness.storage.models import EvalRun
 
-    questions = [
-        {"id": "q1", "question": "What is indexing?", "ground_truth_chunk_ids": ["chunk_1"]}
-    ]
+    questions = [{"id": "q1", "question": "What is indexing?", "ground_truth_chunk_ids": ["chunk_1"]}]
 
-    mock_runner.client.query = MagicMock(return_value=RAGResponse(
-        answer="Indexing optimizes lookups.",
-        retrieved_chunks=[
-            RetrievedChunk(
-                chunk_id="chunk_1",
-                source_doc="index.pdf",
-                text="Indexing optimizes lookups in database tables.",
-                score=0.95,
-                metadata={"is_citation_metadata_only": False},
-            )
-        ],
-        latency_ms=15.0,
-    ))
+    mock_runner.client.query = MagicMock(
+        return_value=RAGResponse(
+            answer="Indexing optimizes lookups.",
+            retrieved_chunks=[
+                RetrievedChunk(
+                    chunk_id="chunk_1",
+                    source_doc="index.pdf",
+                    text="Indexing optimizes lookups in database tables.",
+                    score=0.95,
+                    metadata={"is_citation_metadata_only": False},
+                )
+            ],
+            latency_ms=15.0,
+        )
+    )
 
-    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, patch.object(mock_runner, "faithfulness_scorer") as mock_faith:
+    with (
+        patch.object(mock_runner, "retrieval_scorer") as mock_retrieval,
+        patch.object(mock_runner, "faithfulness_scorer") as mock_faith,
+    ):
         mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
 
         res = mock_runner.execute_pass(
@@ -600,9 +656,11 @@ def test_runner_stage_retrieval_does_not_evaluate_or_persist_faithfulness(mock_r
     assert "faithfulness_coverage" not in saved_metric_names
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_faithfulness_coverage_drop_gate(in_memory_db) -> None:
     """Faithfulness coverage drop exceeding threshold must trigger gate regression."""
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -620,11 +678,13 @@ def test_regression_checker_faithfulness_coverage_drop_gate(in_memory_db) -> Non
         successful_queries=25,
         failed_queries=0,
     )
-    baseline_run.metrics.extend([
-        RunMetric(metric_name="retrieval_precision", value=0.85),
-        RunMetric(metric_name="faithfulness_coverage", value=1.0),
-        RunMetric(metric_name="faithfulness_avg", value=0.90),
-    ])
+    baseline_run.metrics.extend(
+        [
+            RunMetric(metric_name="retrieval_precision", value=0.85),
+            RunMetric(metric_name="faithfulness_coverage", value=1.0),
+            RunMetric(metric_name="faithfulness_avg", value=0.90),
+        ]
+    )
     in_memory_db.save_run(baseline_run)
 
     # Current run: only 20% evaluated coverage (80% drop)
@@ -638,11 +698,13 @@ def test_regression_checker_faithfulness_coverage_drop_gate(in_memory_db) -> Non
         successful_queries=25,
         failed_queries=0,
     )
-    current_run.metrics.extend([
-        RunMetric(metric_name="retrieval_precision", value=0.85),
-        RunMetric(metric_name="faithfulness_coverage", value=0.20),
-        RunMetric(metric_name="faithfulness_avg", value=0.90),
-    ])
+    current_run.metrics.extend(
+        [
+            RunMetric(metric_name="retrieval_precision", value=0.85),
+            RunMetric(metric_name="faithfulness_coverage", value=0.20),
+            RunMetric(metric_name="faithfulness_avg", value=0.90),
+        ]
+    )
     in_memory_db.save_run(current_run)
 
     checker = RegressionChecker(db_manager=in_memory_db)
@@ -652,9 +714,11 @@ def test_regression_checker_faithfulness_coverage_drop_gate(in_memory_db) -> Non
     assert any(r["metric"] == "faithfulness_coverage" and r["type"] == "coverage_drop" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_min_faithfulness_coverage_gate(in_memory_db) -> None:
     """Faithfulness coverage below minimum threshold must trigger gate regression."""
     from datetime import datetime, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -669,10 +733,12 @@ def test_regression_checker_min_faithfulness_coverage_gate(in_memory_db) -> None
         successful_queries=25,
         failed_queries=0,
     )
-    current_run.metrics.extend([
-        RunMetric(metric_name="retrieval_precision", value=0.85),
-        RunMetric(metric_name="faithfulness_coverage", value=0.35),  # Below default min 0.50
-    ])
+    current_run.metrics.extend(
+        [
+            RunMetric(metric_name="retrieval_precision", value=0.85),
+            RunMetric(metric_name="faithfulness_coverage", value=0.35),  # Below default min 0.50
+        ]
+    )
     in_memory_db.save_run(current_run)
 
     checker = RegressionChecker(
@@ -683,9 +749,12 @@ def test_regression_checker_min_faithfulness_coverage_gate(in_memory_db) -> None
 
     assert res["passed"] is False
     assert res["status"] == "execution_health_failed"
-    assert any(r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage" for r in res["regressions"])
+    assert any(
+        r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage" for r in res["regressions"]
+    )
 
 
+@pytest.mark.unit
 def test_reporting_unavailable_faithfulness_renders_na_and_safe_comparison() -> None:
     """Reports render N/A for unavailable faithfulness and comparisons do not misattribute wins."""
     from harness.reporting.comparison_report import ComparisonReporter
@@ -710,9 +779,31 @@ def test_reporting_unavailable_faithfulness_renders_na_and_safe_comparison() -> 
         hallucination_count=0,
         hallucination_rate=0.0,
         latency_profile=LatencyProfile(p50_ms=50.0, p95_ms=80.0, p99_ms=90.0, mean_ms=55.0, std_ms=5.0),
-        category_metrics={"cat_a": {"count": 1, "precision": 0.90, "recall": 0.85, "f1": 0.87, "faithfulness": 0.92, "faithfulness_count": 1, "hallucination_rate": 0.0}},
+        category_metrics={
+            "cat_a": {
+                "count": 1,
+                "precision": 0.90,
+                "recall": 0.85,
+                "f1": 0.87,
+                "faithfulness": 0.92,
+                "faithfulness_count": 1,
+                "hallucination_rate": 0.0,
+            }
+        },
         question_summaries=[
-            QuestionEvalSummary(id="q1", category="cat_a", question="Q?", precision=0.90, recall=0.85, f1=0.87, faithfulness_score=0.92, latency_ms=50.0, is_hallucination=False, passage_faithfulness_available=True, faithfulness_evaluated=True)
+            QuestionEvalSummary(
+                id="q1",
+                category="cat_a",
+                question="Q?",
+                precision=0.90,
+                recall=0.85,
+                f1=0.87,
+                faithfulness_score=0.92,
+                latency_ms=50.0,
+                is_hallucination=False,
+                passage_faithfulness_available=True,
+                faithfulness_evaluated=True,
+            )
         ],
     )
 
@@ -734,9 +825,31 @@ def test_reporting_unavailable_faithfulness_renders_na_and_safe_comparison() -> 
         hallucination_count=0,
         hallucination_rate=0.0,
         latency_profile=LatencyProfile(p50_ms=40.0, p95_ms=60.0, p99_ms=70.0, mean_ms=45.0, std_ms=4.0),
-        category_metrics={"cat_a": {"count": 1, "precision": 0.80, "recall": 0.80, "f1": 0.80, "faithfulness": 0.0, "faithfulness_count": 0, "hallucination_rate": 0.0}},
+        category_metrics={
+            "cat_a": {
+                "count": 1,
+                "precision": 0.80,
+                "recall": 0.80,
+                "f1": 0.80,
+                "faithfulness": 0.0,
+                "faithfulness_count": 0,
+                "hallucination_rate": 0.0,
+            }
+        },
         question_summaries=[
-            QuestionEvalSummary(id="q1", category="cat_a", question="Q?", precision=0.80, recall=0.80, f1=0.80, faithfulness_score=0.0, latency_ms=40.0, is_hallucination=False, passage_faithfulness_available=False, faithfulness_evaluated=False)
+            QuestionEvalSummary(
+                id="q1",
+                category="cat_a",
+                question="Q?",
+                precision=0.80,
+                recall=0.80,
+                f1=0.80,
+                faithfulness_score=0.0,
+                latency_ms=40.0,
+                is_hallucination=False,
+                passage_faithfulness_available=False,
+                faithfulness_evaluated=False,
+            )
         ],
     )
 
@@ -764,9 +877,11 @@ def test_reporting_unavailable_faithfulness_renders_na_and_safe_comparison() -> 
     ComparisonReporter.print_comparison_report(comp)
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_corrupted_baseline_counts_fails_closed(in_memory_db) -> None:
     """Baseline where total != successful + failed must fail with status 'invalid_baseline'."""
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -808,6 +923,7 @@ def test_regression_checker_corrupted_baseline_counts_fails_closed(in_memory_db)
     assert any(r["metric"] == "baseline_query_count_consistency" for r in res["regressions"])
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_empty_db_fails_closed(in_memory_db) -> None:
     """Regression check on empty database must fail closed with status 'no_runs_found'."""
     from harness.regression_check import RegressionChecker
@@ -820,6 +936,7 @@ def test_regression_checker_empty_db_fails_closed(in_memory_db) -> None:
     assert any(r["type"] == "no_runs_found" for r in res["regressions"])
 
 
+@pytest.mark.unit
 def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
     """Retrieval-only run renders 'Not evaluated' for hallucinations, N/A for embedding similarity and flagged column."""
     from harness.reporting.html_report import HTMLReportGenerator
@@ -842,9 +959,7 @@ def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
         mean_llm_judge_score=0.0,
         hallucination_count=0,
         hallucination_rate=0.0,
-        latency_profile=LatencyProfile(
-            p50_ms=45.0, p95_ms=85.0, p99_ms=95.0, mean_ms=50.0, std_ms=12.0
-        ),
+        latency_profile=LatencyProfile(p50_ms=45.0, p95_ms=85.0, p99_ms=95.0, mean_ms=50.0, std_ms=12.0),
         category_metrics={
             "general": {
                 "count": 2,
@@ -898,7 +1013,10 @@ def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
     assert "Not evaluated" in html_report
     assert "Flagged Hallucinations & Low Faithfulness (Not evaluated)" in html_report
     # Embedding similarity KPI card and category column must be N/A
-    assert '<div class="kpi-label">Embedding Sim <span class="badge badge-blue" style="font-size: 10px;">Tier 2</span></div>\n                <div class="kpi-value">N/A</div>' in html_report
+    assert (
+        '<div class="kpi-label">Embedding Sim <span class="badge badge-blue" style="font-size: 10px;">Tier 2</span></div>\n                <div class="kpi-value">N/A</div>'
+        in html_report
+    )
     # Flagged? column must show N/A badge, not NO
     assert '<span class="badge badge-gray">N/A</span>' in html_report
 
@@ -913,9 +1031,11 @@ def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
     assert "| `q01` | `general` | 1.00 | 1.00 | 1.00 | N/A | 0.0 ms | N/A |" in md_report
 
 
+@pytest.mark.mocked_integration
 def test_regression_checker_missing_coverage_fails_closed_when_min_coverage_enabled(in_memory_db) -> None:
     """Missing faithfulness_coverage metric must fail closed when minimum-coverage gate is enabled."""
     from datetime import datetime, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -931,10 +1051,12 @@ def test_regression_checker_missing_coverage_fails_closed_when_min_coverage_enab
         successful_queries=25,
         failed_queries=0,
     )
-    run_no_coverage.metrics.extend([
-        RunMetric(metric_name="retrieval_precision", value=0.85),
-        RunMetric(metric_name="latency_p95", value=150.0),
-    ])
+    run_no_coverage.metrics.extend(
+        [
+            RunMetric(metric_name="retrieval_precision", value=0.85),
+            RunMetric(metric_name="latency_p95", value=150.0),
+        ]
+    )
     in_memory_db.save_run(run_no_coverage)
 
     # 1. When min_faithfulness_coverage is explicitly requested (enabled), missing metric MUST fail closed
@@ -956,31 +1078,35 @@ def test_regression_checker_missing_coverage_fails_closed_when_min_coverage_enab
     assert res_exempt["passed"] is True
 
 
+@pytest.mark.mocked_integration
 def test_runner_stage_all_zero_evaluated_persists_zero_coverage(mock_runner: EvaluationRunner) -> None:
     """Stage 'all' with 0 queries evaluated for passage text must record faithfulness_coverage: 0.0."""
     from harness.clients.contracts import RAGResponse, RetrievedChunk
     from harness.regression_check import RegressionChecker
 
-    questions = [
-        {"id": "q1", "question": "What is Python?", "ground_truth_chunk_ids": ["c1"]}
-    ]
+    questions = [{"id": "q1", "question": "What is Python?", "ground_truth_chunk_ids": ["c1"]}]
 
     # Target returns chunk with empty text (citation metadata only)
-    mock_runner.client.query = MagicMock(return_value=RAGResponse(
-        answer="Python is interpreted.",
-        retrieved_chunks=[
-            RetrievedChunk(
-                chunk_id="c1",
-                source_doc="python.pdf",
-                text="",
-                score=0.9,
-                metadata={"is_citation_metadata_only": True},
-            )
-        ],
-        latency_ms=10.0,
-    ))
+    mock_runner.client.query = MagicMock(
+        return_value=RAGResponse(
+            answer="Python is interpreted.",
+            retrieved_chunks=[
+                RetrievedChunk(
+                    chunk_id="c1",
+                    source_doc="python.pdf",
+                    text="",
+                    score=0.9,
+                    metadata={"is_citation_metadata_only": True},
+                )
+            ],
+            latency_ms=10.0,
+        )
+    )
 
-    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, patch.object(mock_runner, "faithfulness_scorer"):
+    with (
+        patch.object(mock_runner, "retrieval_scorer") as mock_retrieval,
+        patch.object(mock_runner, "faithfulness_scorer"),
+    ):
         mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
         res = mock_runner.execute_pass(
             questions=questions,
@@ -1007,14 +1133,15 @@ def test_runner_stage_all_zero_evaluated_persists_zero_coverage(mock_runner: Eva
     gate_res = checker.check(config_name="citation_only_stage_all", stage="all")
     assert gate_res["passed"] is False
     assert any(
-        r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage"
-        for r in gate_res["regressions"]
+        r["metric"] == "faithfulness_coverage" and r["type"] == "insufficient_coverage" for r in gate_res["regressions"]
     )
 
 
+@pytest.mark.mocked_integration
 def test_textless_adapter_stage_all_exempt_from_coverage_unless_opted_in(in_memory_db) -> None:
     """Text-less adapters running stage='all' must be exempt from coverage floor unless opted-in."""
     from datetime import datetime, timezone
+
     from harness.regression_check import RegressionChecker
     from harness.storage.models import EvalRun, RunMetric
 
@@ -1030,13 +1157,15 @@ def test_textless_adapter_stage_all_exempt_from_coverage_unless_opted_in(in_memo
         successful_queries=25,
         failed_queries=0,
     )
-    run_all.metrics.extend([
-        RunMetric(metric_name="retrieval_precision", value=0.88),
-        RunMetric(metric_name="retrieval_recall", value=0.82),
-        RunMetric(metric_name="retrieval_f1", value=0.85),
-        RunMetric(metric_name="latency_p95", value=140.0),
-        RunMetric(metric_name="faithfulness_coverage", value=0.0),
-    ])
+    run_all.metrics.extend(
+        [
+            RunMetric(metric_name="retrieval_precision", value=0.88),
+            RunMetric(metric_name="retrieval_recall", value=0.82),
+            RunMetric(metric_name="retrieval_f1", value=0.85),
+            RunMetric(metric_name="latency_p95", value=140.0),
+            RunMetric(metric_name="faithfulness_coverage", value=0.0),
+        ]
+    )
     in_memory_db.save_run(run_all)
 
     # 1. Default checker (min_faithfulness_coverage=None): exempt and passes baseline!
@@ -1058,6 +1187,7 @@ def test_textless_adapter_stage_all_exempt_from_coverage_unless_opted_in(in_memo
     )
 
 
+@pytest.mark.mocked_integration
 def test_runner_stage_latency_does_not_evaluate_faithfulness(mock_runner: EvaluationRunner) -> None:
     """Stage 'latency' must strictly measure timings without evaluating faithfulness."""
     from harness.clients.contracts import RAGResponse, RetrievedChunk
@@ -1069,21 +1199,25 @@ def test_runner_stage_latency_does_not_evaluate_faithfulness(mock_runner: Evalua
         {"id": "q2", "question": "What is asyncio?", "ground_truth_chunk_ids": ["c2"]},
     ]
 
-    mock_runner.client.query = MagicMock(return_value=RAGResponse(
-        answer="Python asyncio provides event loop cooperative multitasking.",
-        retrieved_chunks=[
-            RetrievedChunk(
-                chunk_id="c1",
-                source_doc="doc.pdf",
-                text="Cooperative multitasking is achieved via event loops.",
-                score=0.95,
-            )
-        ],
-        latency_ms=42.0,
-    ))
+    mock_runner.client.query = MagicMock(
+        return_value=RAGResponse(
+            answer="Python asyncio provides event loop cooperative multitasking.",
+            retrieved_chunks=[
+                RetrievedChunk(
+                    chunk_id="c1",
+                    source_doc="doc.pdf",
+                    text="Cooperative multitasking is achieved via event loops.",
+                    score=0.95,
+                )
+            ],
+            latency_ms=42.0,
+        )
+    )
 
-    with patch.object(mock_runner, "retrieval_scorer") as mock_retrieval, \
-         patch.object(mock_runner, "faithfulness_scorer") as mock_faith:
+    with (
+        patch.object(mock_runner, "retrieval_scorer") as mock_retrieval,
+        patch.object(mock_runner, "faithfulness_scorer") as mock_faith,
+    ):
         mock_retrieval.score.return_value = MagicMock(precision=1.0, recall=1.0, f1=1.0)
 
         res = mock_runner.execute_pass(
@@ -1121,6 +1255,3 @@ def test_runner_stage_latency_does_not_evaluate_faithfulness(mock_runner: Evalua
     md = MarkdownReportGenerator.generate_run_report(res)
     assert "*Not evaluated for this evaluation pass (faithfulness scoring was not executed).*" in md
     assert "*No hallucinations detected in this evaluation pass.*" not in md
-
-
-

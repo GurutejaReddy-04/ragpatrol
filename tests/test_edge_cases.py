@@ -1,15 +1,13 @@
 """
-Edge Case & Regression Verification Test Suite.
-
-Directly verifies that all issues identified in the independent audit
-
-have been resolved and are covered by automated regression tests.
+Edge case and error-handling regression tests for RAGPatrol clients, scorers, and adapters.
 """
 
 from unittest.mock import MagicMock, patch
+
 import httpx
 import pytest
 from starlette.testclient import TestClient
+from stub_app.fake_rag_api import app as stub_fastapi_app
 
 from harness.clients.contracts import (
     normalize_citebase_response,
@@ -27,18 +25,13 @@ from harness.runner import StageRunResult
 from harness.scorers.faithfulness import FaithfulnessScorer
 from harness.scorers.latency import LatencyProfile
 from harness.scorers.retrieval import compute_retrieval_metrics
-from stub_app.fake_rag_api import app as stub_fastapi_app
 
-
-# --- Priority 1 & 2: RAG Client & Retry Logic ---
+# --- RAG Client & Retry Logic ---
 
 
 @pytest.mark.mocked_integration
 def test_tenacity_retries_on_transient_network_error():
-    """
-    Verify that transient network errors are retried by tenacity.
-    Fails on first attempt with ConnectError, succeeds on second attempt.
-    """
+    """Verify that transient network errors are retried and succeed on subsequent attempts."""
     attempt = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -66,9 +59,8 @@ def test_tenacity_retries_on_transient_network_error():
 
 @pytest.mark.mocked_integration
 def test_exhausted_retries_raises_rag_connection_error():
-    """
-    When all retries fail on network errors, RAGConnectionError is raised cleanly.
-    """
+    """When all retries fail on network errors, RAGConnectionError is raised."""
+
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("Unreachable host", request=request)
 
@@ -90,10 +82,7 @@ def test_exhausted_retries_raises_rag_connection_error():
 
 @pytest.mark.mocked_integration
 def test_retry_on_transient_http_429_and_503():
-    """
-    Verify that HTTP 429 (Rate Limit) and 503 (Unavailable) are retried.
-    Fails on attempt 1 with 429, succeeds on attempt 2 with 200.
-    """
+    """Verify that HTTP 429 and 503 responses are retried and recover when a 200 follows."""
     attempt = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -119,14 +108,12 @@ def test_retry_on_transient_http_429_and_503():
     assert attempt == 2
 
 
-# --- Priority 1 & 2: Faithfulness Scorer ---
+# --- Faithfulness Scorer Edge Cases ---
 
 
 @pytest.mark.unit
 def test_faithfulness_none_answer_does_not_crash():
-    """
-    Passing answer=None to compute_embedding_similarity must not raise AttributeError.
-    """
+    """Passing answer=None to compute_embedding_similarity must not raise AttributeError."""
     scorer = FaithfulnessScorer()
     sim, lat = scorer.compute_embedding_similarity(None, "Valid context text")
     assert sim == 0.0
@@ -139,31 +126,27 @@ def test_faithfulness_none_answer_does_not_crash():
 
 @pytest.mark.unit
 def test_embedding_model_load_failure_raises_embedding_model_error():
-    """
-    If SentenceTransformer fails to load, EmbeddingModelError is raised.
-    """
+    """If SentenceTransformer fails to load, EmbeddingModelError is raised."""
     import harness.scorers.faithfulness as f_mod
 
-    with patch("harness.scorers.faithfulness._EMBEDDING_MODEL", None):
-        with patch(
+    with (
+        patch("harness.scorers.faithfulness._EMBEDDING_MODEL", None),
+        patch(
             "harness.scorers.faithfulness.SentenceTransformer",
             side_effect=RuntimeError("CUDA Out of Memory"),
-        ):
-            with pytest.raises(EmbeddingModelError) as exc_info:
-                f_mod.get_embedding_model()
-            assert "CUDA Out of Memory" in str(exc_info.value)
+        ),
+    ):
+        with pytest.raises(EmbeddingModelError) as exc_info:
+            f_mod.get_embedding_model()
+        assert "CUDA Out of Memory" in str(exc_info.value)
 
 
 @pytest.mark.unit
 def test_dynamic_weight_fallback_and_hallucination_flag():
-    """
-    When LLM judge fails or is unavailable:
-    1. Effective weights dynamically adjust to 100% embedding similarity.
-    2. is_hallucination is flagged as True due to lack of verification reliability.
-    """
+    """When the LLM judge fails or is unavailable, fallback uses 100% embedding similarity and flags hallucination."""
     scorer = FaithfulnessScorer(embedding_weight=0.4, llm_judge_weight=0.6)
 
-    # Mock call_llm_judge to return failure/unavailable reasoning
+    # Mock call_llm_judge to return failure/unavailable status explicitly
     from harness.scorers.faithfulness import JudgeCallResult
 
     scorer.call_llm_judge = MagicMock(
@@ -185,15 +168,12 @@ def test_dynamic_weight_fallback_and_hallucination_flag():
     assert result.is_hallucination is True
 
 
-# --- Priority 1 & 2: Contracts & Normalization ---
+# --- Contracts & Normalization Edge Cases ---
 
 
 @pytest.mark.unit
 def test_contracts_null_retrieved_chunks_does_not_crash():
-    """
-    When target API responds with {"retrieved_chunks": null},
-    normalize_target_response must coalesce to an empty list without TypeError.
-    """
+    """When target API responds with {"retrieved_chunks": null}, normalize_target_response coalesces to []."""
     payload = {
         "answer": "Valid synthesized answer",
         "retrieved_chunks": None,
@@ -205,10 +185,7 @@ def test_contracts_null_retrieved_chunks_does_not_crash():
 
 @pytest.mark.unit
 def test_contracts_null_answer_does_not_fail_validation():
-    """
-    When target API responds with {"answer": null},
-    normalize_target_response must coalesce answer to empty string "".
-    """
+    """When target API responds with {"answer": null}, normalize_target_response coalesces answer to ""."""
     payload = {
         "answer": None,
         "retrieved_chunks": [],
@@ -219,11 +196,8 @@ def test_contracts_null_answer_does_not_fail_validation():
 
 
 @pytest.mark.unit
-def test_stub_adapter_unrecognized_schema_raises_value_error():
-    """
-    If normalize_stub_response receives a dictionary missing both
-    'answer_text' and 'sources', it raises ValueError rather than producing garbage.
-    """
+def test_stub_adapter_unrecognized_schema_raises_rag_response_error():
+    """Unrecognized stub payloads missing both 'answer_text' and 'sources' raise RAGResponseError."""
     invalid_payload = {"unknown_key": "some_value", "data": [1, 2, 3]}
     with pytest.raises(RAGResponseError) as exc_info:
         normalize_stub_response(invalid_payload)
@@ -232,25 +206,19 @@ def test_stub_adapter_unrecognized_schema_raises_value_error():
 
 @pytest.mark.unit
 def test_citebase_validation_error_re_raised_as_rag_response_error():
-    """
-    If CiteBase receives a malformed payload, ValidationError is caught,
-    logged, and re-raised as RAGResponseError.
-    """
+    """Malformed CiteBase payloads wrap Pydantic ValidationError into RAGResponseError."""
     malformed_payload = {"sources": "not_a_list"}
     with pytest.raises(RAGResponseError) as exc_info:
         normalize_citebase_response(malformed_payload)
     assert "CiteBase response schema validation failed" in str(exc_info.value)
 
 
-# --- Priority 2: Retrieval Scorer Type Coercion ---
+# --- Retrieval Scorer Type Coercion ---
 
 
 @pytest.mark.unit
 def test_compute_retrieval_metrics_integer_ids_coercion():
-    """
-    compute_retrieval_metrics must coerce integer IDs to strings
-    so mixed integer and string IDs match accurately.
-    """
+    """compute_retrieval_metrics coerces integer IDs to strings so mixed IDs match accurately."""
     retrieved = [101, 102, 103]
     ground_truth = ["101", "102"]
 
@@ -261,15 +229,12 @@ def test_compute_retrieval_metrics_integer_ids_coercion():
     assert metrics["recall"] == 1.0
 
 
-# --- Priority 2: Comparison Reporter None Latency Profile ---
+# --- Comparison Reporter None Latency Profile ---
 
 
 @pytest.mark.mocked_integration
 def test_comparison_none_latency_profile_does_not_crash():
-    """
-    If a StageRunResult has latency_profile=None, ComparisonReporter.compare
-    must guard the access without raising AttributeError.
-    """
+    """ComparisonReporter.compare handles latency_profile=None without raising AttributeError."""
     res_a = StageRunResult(
         config_name="cfg_a",
         cache_state="cold",
@@ -302,14 +267,12 @@ def test_comparison_none_latency_profile_does_not_crash():
     assert len(report["metrics_comparison"]) > 0
 
 
-# --- Priority 3: Stub API Error Simulation ---
+# --- Stub API Error Simulation ---
 
 
 @pytest.mark.local_integration
 def test_fake_rag_api_simulate_error():
-    """
-    fake_rag_api endpoint supports ?simulate_error=500 for robustness testing.
-    """
+    """fake_rag_api endpoint supports ?simulate_error=<code> for error-handling tests."""
     client = TestClient(stub_fastapi_app)
     resp = client.post("/query?simulate_error=500", json={"question": "hello"})
     assert resp.status_code == 500
