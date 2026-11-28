@@ -5,8 +5,8 @@ Tests winner identification across quality and latency metrics, per-category bre
 tie handling, and graceful unreachable config detection.
 """
 
-from typing import Optional
 import pytest
+
 from harness.reporting.comparison_report import ComparisonReporter
 from harness.runner import StageRunResult
 from harness.scorers.latency import LatencyProfile
@@ -21,7 +21,7 @@ def create_sample_result(
     p50: float,
     p95: float,
     p99: float,
-    category_metrics: Optional[dict] = None,
+    category_metrics: dict | None = None,
     successful_queries: int = 25,
 ) -> StageRunResult:
     """Helper to build a StageRunResult fixture."""
@@ -47,9 +47,20 @@ def create_sample_result(
             min_ms=p50 * 0.8,
             max_ms=p99 * 1.1,
         ),
-        category_metrics=category_metrics or {
-            "easy": {"precision": precision + 0.05, "recall": recall + 0.05, "f1": f1 + 0.05, "faithfulness": faithfulness},
-            "edge": {"precision": precision - 0.05, "recall": recall - 0.05, "f1": f1 - 0.05, "faithfulness": faithfulness},
+        category_metrics=category_metrics
+        or {
+            "easy": {
+                "precision": precision + 0.05,
+                "recall": recall + 0.05,
+                "f1": f1 + 0.05,
+                "faithfulness": faithfulness,
+            },
+            "edge": {
+                "precision": precision - 0.05,
+                "recall": recall - 0.05,
+                "f1": f1 - 0.05,
+                "faithfulness": faithfulness,
+            },
         },
         question_summaries=[],
     )
@@ -136,8 +147,10 @@ def test_comparison_unreachable_config() -> None:
 
     # Config B unreachable with explicit error
     report = ComparisonReporter.compare(
-        "cfg_online", res_a,
-        "cfg_offline", None,
+        "cfg_online",
+        res_a,
+        "cfg_offline",
+        None,
         error_b="Connection refused at http://localhost:9999",
     )
 

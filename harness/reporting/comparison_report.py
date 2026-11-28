@@ -7,6 +7,7 @@ and identifying metric winners.
 """
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -14,6 +15,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _is_finite_number(val: Any) -> bool:
+    """Return True if val is a non-boolean int or float with a finite value."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 class ComparisonReporter:
@@ -38,8 +43,8 @@ class ComparisonReporter:
         result_a: Optional["StageRunResult"],
         config_b_name: str,
         result_b: Optional["StageRunResult"],
-        error_a: Optional[str] = None,
-        error_b: Optional[str] = None,
+        error_a: str | None = None,
+        error_b: str | None = None,
     ) -> dict[str, Any]:
         """
         Produce a structured comparison dictionary between two evaluation runs.
@@ -60,14 +65,26 @@ class ComparisonReporter:
             unreachable.append(config_b_name)
 
         if unreachable:
-            err_msg_a = error_a or ("No successful queries" if result_a and result_a.successful_queries == 0 else "Server unreachable")
-            err_msg_b = error_b or ("No successful queries" if result_b and result_b.successful_queries == 0 else "Server unreachable")
+            err_msg_a = error_a or (
+                "No successful queries" if result_a and result_a.successful_queries == 0 else "Server unreachable"
+            )
+            err_msg_b = error_b or (
+                "No successful queries" if result_b and result_b.successful_queries == 0 else "Server unreachable"
+            )
 
             return {
                 "status": "unreachable",
                 "unreachable_configs": unreachable,
-                "config_a": {"name": config_a_name, "reachable": config_a_name not in unreachable, "error": err_msg_a if config_a_name in unreachable else None},
-                "config_b": {"name": config_b_name, "reachable": config_b_name not in unreachable, "error": err_msg_b if config_b_name in unreachable else None},
+                "config_a": {
+                    "name": config_a_name,
+                    "reachable": config_a_name not in unreachable,
+                    "error": err_msg_a if config_a_name in unreachable else None,
+                },
+                "config_b": {
+                    "name": config_b_name,
+                    "reachable": config_b_name not in unreachable,
+                    "error": err_msg_b if config_b_name in unreachable else None,
+                },
                 "summary": f"Comparison aborted: configuration(s) {', '.join(unreachable)} unreachable.",
                 "metrics_comparison": [],
                 "category_comparison": {},
@@ -92,30 +109,39 @@ class ComparisonReporter:
                 val_a = getattr(result_a, attr, 0.0)
                 val_b = getattr(result_b, attr, 0.0)
 
-            # Check if faithfulness was evaluated for both configurations
+            # Check if faithfulness was genuinely evaluated for both configurations
             if attr == "mean_faithfulness":
-                faith_a_eval = (getattr(result_a, "faithfulness_evaluated_queries", 0) > 0) or (
-                    getattr(result_a, "stage", "") in ("faithfulness", "all")
-                    and getattr(result_a, "passage_faithfulness_available", True)
-                    and getattr(result_a, "mean_faithfulness", 0.0) > 0.0
-                )
-                faith_b_eval = (getattr(result_b, "faithfulness_evaluated_queries", 0) > 0) or (
-                    getattr(result_b, "stage", "") in ("faithfulness", "all")
-                    and getattr(result_b, "passage_faithfulness_available", True)
-                    and getattr(result_b, "mean_faithfulness", 0.0) > 0.0
-                )
+                faith_a_eval = bool(getattr(result_a, "has_faithfulness_metrics", False))
+                faith_b_eval = bool(getattr(result_b, "has_faithfulness_metrics", False))
                 if not (faith_a_eval and faith_b_eval):
                     disp_val_a = val_a if faith_a_eval else "N/A"
                     disp_val_b = val_b if faith_b_eval else "N/A"
-                    metrics_rows.append({
+                    metrics_rows.append(
+                        {
+                            "metric": metric_label,
+                            "val_a": disp_val_a,
+                            "val_b": disp_val_b,
+                            "higher_is_better": higher_is_better,
+                            "unit": unit,
+                            "winner": "N/A",
+                        }
+                    )
+                    continue
+
+            if not (_is_finite_number(val_a) and _is_finite_number(val_b)):
+                disp_val_a = val_a if _is_finite_number(val_a) else "N/A"
+                disp_val_b = val_b if _is_finite_number(val_b) else "N/A"
+                metrics_rows.append(
+                    {
                         "metric": metric_label,
                         "val_a": disp_val_a,
                         "val_b": disp_val_b,
                         "higher_is_better": higher_is_better,
                         "unit": unit,
                         "winner": "N/A",
-                    })
-                    continue
+                    }
+                )
+                continue
 
             # Determine winner
             diff = val_a - val_b
@@ -129,20 +155,25 @@ class ComparisonReporter:
                 winner = config_b_name
                 wins_b += 1
 
-            metrics_rows.append({
-                "metric": metric_label,
-                "val_a": val_a,
-                "val_b": val_b,
-                "higher_is_better": higher_is_better,
-                "unit": unit,
-                "winner": winner,
-            })
+            metrics_rows.append(
+                {
+                    "metric": metric_label,
+                    "val_a": val_a,
+                    "val_b": val_b,
+                    "higher_is_better": higher_is_better,
+                    "unit": unit,
+                    "winner": winner,
+                }
+            )
 
         total_eval = len([r for r in metrics_rows if r["winner"] != "N/A"])
         overall_winner = (
-            config_a_name if wins_a > wins_b
-            else config_b_name if wins_b > wins_a
-            else "Tie" if total_eval > 0
+            config_a_name
+            if wins_a > wins_b
+            else config_b_name
+            if wins_b > wins_a
+            else "Tie"
+            if total_eval > 0
             else "N/A"
         )
         if total_eval == 0:
@@ -207,8 +238,8 @@ class ComparisonReporter:
         for row in report["metrics_comparison"]:
             unit = row["unit"]
             winner = row["winner"]
-            is_numeric_a = isinstance(row["val_a"], (int, float))
-            is_numeric_b = isinstance(row["val_b"], (int, float))
+            is_numeric_a = _is_finite_number(row["val_a"])
+            is_numeric_b = _is_finite_number(row["val_b"])
 
             if is_numeric_a:
                 str_a = f"{row['val_a'] * 100:.1f}%" if unit == "%" else f"{row['val_a']:.1f} ms"
@@ -242,11 +273,15 @@ class ComparisonReporter:
 
             faith_a = a.get("faithfulness")
             faith_b = b.get("faithfulness")
-            faith_str_a = f"{faith_a*100:.0f}%" if faith_a is not None and a.get("faithfulness_count", 1) > 0 else "N/A"
-            faith_str_b = f"{faith_b*100:.0f}%" if faith_b is not None and b.get("faithfulness_count", 1) > 0 else "N/A"
+            faith_str_a = (
+                f"{faith_a * 100:.0f}%" if faith_a is not None and a.get("faithfulness_count", 1) > 0 else "N/A"
+            )
+            faith_str_b = (
+                f"{faith_b * 100:.0f}%" if faith_b is not None and b.get("faithfulness_count", 1) > 0 else "N/A"
+            )
 
-            fmt_a = f"{a.get('precision', 0)*100:.0f}% / {a.get('recall', 0)*100:.0f}% / {a.get('f1', 0)*100:.0f}% / {faith_str_a}"
-            fmt_b = f"{b.get('precision', 0)*100:.0f}% / {b.get('recall', 0)*100:.0f}% / {b.get('f1', 0)*100:.0f}% / {faith_str_b}"
+            fmt_a = f"{a.get('precision', 0) * 100:.0f}% / {a.get('recall', 0) * 100:.0f}% / {a.get('f1', 0) * 100:.0f}% / {faith_str_a}"
+            fmt_b = f"{b.get('precision', 0) * 100:.0f}% / {b.get('recall', 0) * 100:.0f}% / {b.get('f1', 0) * 100:.0f}% / {faith_str_b}"
 
             print(f"| {cat:<10} | {fmt_a:<30} | {fmt_b:<30} |")
 

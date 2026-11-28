@@ -6,6 +6,7 @@ using mock evaluation fixtures with zero live network dependencies.
 """
 
 import pytest
+
 from harness.reporting.comparison_report import ComparisonReporter
 from harness.reporting.html_report import HTMLReportGenerator
 from harness.reporting.markdown_report import MarkdownReportGenerator
@@ -39,8 +40,22 @@ def sample_stage_result() -> StageRunResult:
             max_ms=100.0,
         ),
         category_metrics={
-            "easy": {"count": 1, "precision": 1.0, "recall": 1.0, "f1": 1.0, "faithfulness": 0.95, "hallucination_rate": 0.0},
-            "edge": {"count": 1, "precision": 0.70, "recall": 0.60, "f1": 0.648, "faithfulness": 0.81, "hallucination_rate": 1.0},
+            "easy": {
+                "count": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "f1": 1.0,
+                "faithfulness": 0.95,
+                "hallucination_rate": 0.0,
+            },
+            "edge": {
+                "count": 1,
+                "precision": 0.70,
+                "recall": 0.60,
+                "f1": 0.648,
+                "faithfulness": 0.81,
+                "hallucination_rate": 1.0,
+            },
         },
         question_summaries=[
             QuestionEvalSummary(

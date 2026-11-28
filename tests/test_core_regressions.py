@@ -1560,3 +1560,303 @@ def test_runner_cli_stage_faithfulness_exits_1_on_phase2_total_crash(
     finally:
         mock_http.close()
         reset_settings()
+
+
+@pytest.mark.mocked_integration
+def test_runner_all_failed_judges_renders_na_and_omits_db_judge_metric() -> None:
+    """When every LLM judge call fails (n_judge == 0), reports show N/A and DB omits llm_judge_score_avg."""
+    import httpx
+    from sqlalchemy.pool import StaticPool
+
+    from harness.regression_check import RegressionChecker
+    from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+    from harness.runner import EvaluationRunner
+    from harness.scorers.faithfulness import JudgeCallResult
+    from harness.storage.db import DatabaseManager
+
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "answer_text": "Grounded answer",
+                "sources": [{"doc": "asyncio_guide", "page": 1, "content": "Asyncio passage"}],
+                "response_time_ms": 10.0,
+            },
+        )
+
+    runner_obj.client._client.close()
+    runner_obj.client._client = httpx.Client(base_url="http://mock:8001", transport=httpx.MockTransport(handler))
+    runner_obj.faithfulness_scorer.compute_embedding_similarity = mock.MagicMock(return_value=(0.9, 1.0))  # type: ignore[method-assign]
+    runner_obj.faithfulness_scorer.call_llm_judge = mock.MagicMock(  # type: ignore[method-assign]
+        return_value=JudgeCallResult(3.0, "Judge unavailable", [], 5.0, None, False)
+    )
+
+    questions = [
+        {
+            "id": "q1",
+            "category": "cat_a",
+            "question": "What is asyncio?",
+            "ground_truth_chunk_ids": ["doc_asyncio_guide_chunk_1"],
+        }
+    ]
+
+    try:
+        res = runner_obj.execute_pass(questions=questions, stage="all", cache_state="warm", dry_run=False)
+        assert res.faithfulness_evaluated_queries == 1
+        assert res.judge_evaluated_queries == 0
+        assert res.has_faithfulness_metrics is True
+        assert res.has_judge_metrics is False
+        assert res.question_summaries[0].llm_judge_score == 0.0
+
+        saved = runner_obj.db.get_run_by_id(res.run_id)
+        assert saved is not None
+        assert all(m.metric_name != "llm_judge_score_avg" for m in saved.metrics)
+
+        html_out = HTMLReportGenerator.generate_run_report(res)
+        md_out = MarkdownReportGenerator.generate_run_report(res)
+        assert "0.0/5.0" not in html_out
+        assert "3.0/5.0" not in html_out
+        assert (
+            '<div class="kpi-label">Judge Score <span class="badge badge-yellow" style="font-size: 10px;">Tier 3</span></div>\n                <div class="kpi-value">N/A</div>'
+            in html_out
+        )
+        assert "| **Mean LLM Judge Score** | N/A (Not evaluated) | >= 3.50 / 5.0 | N/A |" in md_out
+        assert "- **LLM Judge Score:** N/A" in md_out
+        assert "0.00 / 5.0" not in md_out
+
+        # Baseline DB gate must still operate cleanly without missing/non-finite metric failures
+        checker = RegressionChecker(db_manager=runner_obj.db)
+        gate_res = checker.check(config_name="default", stage="all")
+        assert gate_res["status"] != "missing_required_metric"
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.unit
+def test_html_and_markdown_reports_render_latency_cold_run_and_escape_xss() -> None:
+    """Verify HTML report renders latency KPIs & cold_run speedup, escapes non-numeric cells, and MD uses dynamic count."""
+    from harness.reporting.html_report import HTMLReportGenerator
+    from harness.reporting.markdown_report import MarkdownReportGenerator
+    from harness.runner import QuestionEvalSummary, StageRunResult
+    from harness.scorers.latency import LatencyProfile
+
+    cold = StageRunResult(
+        config_name="demo",
+        cache_state="cold",
+        stage="all",
+        total_queries=2,
+        successful_queries=2,
+        failed_queries=0,
+        mean_precision=0.9,
+        mean_recall=0.9,
+        mean_f1=0.9,
+        mean_faithfulness=0.9,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(
+            sample_count=2, p50_ms=200.0, p95_ms=300.0, p99_ms=350.0, mean_ms=210.0, std_ms=20.0
+        ),
+        category_metrics={},
+        question_summaries=[],
+    )
+    warm = cold.model_copy(
+        update={
+            "cache_state": "warm",
+            "faithfulness_evaluated_queries": 2,
+            "latency_profile": LatencyProfile(
+                sample_count=2, p50_ms=20.0, p95_ms=30.0, p99_ms=35.0, mean_ms=21.0, std_ms=2.0
+            ),
+            "question_summaries": [
+                QuestionEvalSummary(id="q1", category="easy", question="Q1"),
+                QuestionEvalSummary(id="q2", category="easy", question="Q2"),
+            ],
+        }
+    )
+
+    html_doc = HTMLReportGenerator.generate_run_report(warm, cold_run=cold)
+    assert "Latency Percentile Profile" in html_doc
+    assert "200.0 ms" in html_doc
+    assert "10.0x" in html_doc
+
+    comp_payload = {
+        "status": "success",
+        "config_a_name": "a",
+        "config_b_name": "b",
+        "winner": "a",
+        "summary": "summary",
+        "metrics_comparison": [
+            {
+                "metric": "Faithfulness",
+                "val_a": "<script>alert(1)</script>",
+                "val_b": "N/A",
+                "unit": "%",
+                "winner": "N/A",
+            }
+        ],
+        "category_comparison": {},
+    }
+    html_comp = HTMLReportGenerator.generate_comparison_report(comp_payload)
+    assert "<script>alert(1)</script>" not in html_comp
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_comp
+
+    md_doc = MarkdownReportGenerator.generate_run_report(warm, cold_run=cold)
+    assert "(2 queries)" in md_doc
+    assert "(25 queries)" not in md_doc
+    assert "| PASS |" in md_doc
+    assert "✅" not in md_doc
+
+
+@pytest.mark.unit
+def test_save_run_report_uses_non_duplicated_run_id_filename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify save_run_report avoids duplicating run_ and timestamp when run_id is populated."""
+    from sqlalchemy.pool import StaticPool
+
+    from harness.config import HarnessSettings
+    from harness.runner import EvaluationRunner, StageRunResult
+    from harness.scorers.latency import LatencyProfile
+    from harness.storage.db import DatabaseManager
+
+    monkeypatch.chdir(tmp_path)
+    settings = HarnessSettings()
+    runner_obj = EvaluationRunner(settings=settings, base_url="http://mock:8001", adapter="stub")
+    runner_obj.db.close()
+    runner_obj.db = DatabaseManager(
+        database_url="sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    run_res = StageRunResult(
+        run_id="run_20261124_120000_abc123",
+        config_name="default",
+        cache_state="warm",
+        stage="retrieval",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+        mean_precision=1.0,
+        mean_recall=1.0,
+        mean_f1=1.0,
+        mean_faithfulness=0.0,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(),
+        category_metrics={},
+        question_summaries=[],
+    )
+    try:
+        paths = runner_obj.save_run_report(run_res, format_type="both")
+        names = sorted(p.name for p in paths)
+        assert names == [
+            "default_run_20261124_120000_abc123.html",
+            "default_run_20261124_120000_abc123.md",
+        ]
+    finally:
+        runner_obj.close()
+
+
+@pytest.mark.unit
+def test_comparison_reporter_non_finite_metrics_render_na() -> None:
+    """ComparisonReporter must treat NaN/Inf values as N/A instead of misattributing wins to config_b."""
+    from harness.reporting.comparison_report import ComparisonReporter
+    from harness.runner import StageRunResult
+    from harness.scorers.latency import LatencyProfile
+
+    base = StageRunResult(
+        config_name="cfg_a",
+        cache_state="warm",
+        stage="retrieval",
+        total_queries=1,
+        successful_queries=1,
+        failed_queries=0,
+        mean_precision=float("nan"),
+        mean_recall=0.80,
+        mean_f1=0.80,
+        mean_faithfulness=0.0,
+        hallucination_count=0,
+        hallucination_rate=0.0,
+        latency_profile=LatencyProfile(p50_ms=float("inf"), p95_ms=50.0, p99_ms=60.0),
+        category_metrics={},
+        question_summaries=[],
+    )
+    other = base.model_copy(
+        update={
+            "config_name": "cfg_b",
+            "mean_precision": 0.70,
+            "latency_profile": LatencyProfile(p50_ms=40.0, p95_ms=50.0, p99_ms=60.0),
+        }
+    )
+
+    comp = ComparisonReporter.compare("cfg_a", base, "cfg_b", other)
+    prec_row = next(r for r in comp["metrics_comparison"] if r["metric"] == "Precision")
+    assert prec_row["val_a"] == "N/A"
+    assert prec_row["val_b"] == 0.70
+    assert prec_row["winner"] == "N/A"
+
+    p50_row = next(r for r in comp["metrics_comparison"] if r["metric"] == "Latency p50")
+    assert p50_row["val_a"] == "N/A"
+    assert p50_row["winner"] == "N/A"
+    assert comp["wins_b"] == 0
+
+    # When all comparable metrics are non-finite, overall winner must be N/A
+    all_nan_a = base.model_copy(
+        update={
+            "mean_recall": float("nan"),
+            "mean_f1": float("nan"),
+            "latency_profile": LatencyProfile.model_construct(
+                p50_ms=float("nan"), p95_ms=float("nan"), p99_ms=float("nan")
+            ),
+        }
+    )
+    comp_none = ComparisonReporter.compare("cfg_a", all_nan_a, "cfg_b", other)
+    assert comp_none["winner"] == "N/A"
+    assert comp_none["summary"] == "No comparable metrics were evaluated."
+
+
+@pytest.mark.unit
+def test_dashboard_kpi_formatting_and_unique_minute_chart_labels() -> None:
+    """Verify dashboard KPI formatting returns N/A on missing/NaN and chart index labels remain unique."""
+    import pandas as pd
+
+    from harness.reporting.dashboard import _format_kpi_value, _prepare_chart_df
+
+    mixed_row = pd.Series(
+        {
+            "retrieval_precision": 0.85,
+            "faithfulness_avg": float("nan"),
+            "latency_p50": float("inf"),
+            "latency_p95": None,
+            "bad_bool": True,
+            "bad_str": "invalid",
+        }
+    )
+    assert _format_kpi_value(mixed_row, "retrieval_precision", is_percent=True) == "85.0%"
+    assert _format_kpi_value(mixed_row, "faithfulness_avg", is_percent=True) == "N/A"
+    assert _format_kpi_value(mixed_row, "missing_metric", is_percent=True) == "N/A"
+    assert _format_kpi_value(mixed_row, "latency_p50", is_percent=False) == "N/A"
+    assert _format_kpi_value(mixed_row, "latency_p95", is_percent=False) == "N/A"
+    assert _format_kpi_value(mixed_row, "bad_bool", is_percent=True) == "N/A"
+    assert _format_kpi_value(mixed_row, "bad_str", is_percent=False) == "N/A"
+
+    df = pd.DataFrame(
+        [
+            {"run_id": "run_1", "timestamp": "2026-11-24T10:15:01Z", "retrieval_precision": 0.80},
+            {"run_id": "run_2", "timestamp": "2026-11-24T10:15:45Z", "retrieval_precision": 0.85},
+            {"run_id": "run_1", "timestamp": "2026-11-24T10:15:59Z", "retrieval_precision": 0.90},
+        ]
+    )
+    chart_df = _prepare_chart_df(df, ["retrieval_precision"])
+    assert chart_df is not None
+    assert len(chart_df.index) == 3
+    assert chart_df.index.is_unique
+    assert "run_1" in chart_df.index[0]
+    assert "run_2" in chart_df.index[1]

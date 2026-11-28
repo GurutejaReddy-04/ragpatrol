@@ -1024,7 +1024,7 @@ def test_reporting_retrieval_only_renders_not_evaluated_and_na() -> None:
     md_report = MarkdownReportGenerator.generate_run_report(retrieval_run)
     assert "*No hallucinations detected in this evaluation pass.*" not in md_report
     assert "*Not evaluated for this evaluation pass (faithfulness scoring was not executed).*" in md_report
-    assert "| **Mean Embedding Similarity** | N/A (Not evaluated) | >= 0.60 | ℹ️ N/A |" in md_report
+    assert "| **Mean Embedding Similarity** | N/A (Not evaluated) | >= 0.60 | N/A |" in md_report
     # Category table must render N/A for Emb Sim and Faithfulness
     assert "| `general` | 2 | 85.0% | 80.0% | 82.4% | N/A | N/A | N/A | N/A |" in md_report
     # Question trace must render N/A for Flagged? column
