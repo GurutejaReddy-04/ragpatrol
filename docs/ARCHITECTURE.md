@@ -143,46 +143,55 @@ RAGPatrol evaluates the resulting output set at the HTTP boundary.
 
 ## 5. Storage Schema & Regression Gating Engine
 
-Evaluation results are persisted to `eval_runs` and `question_evals` tables in SQLite or PostgreSQL:
+Evaluation results are persisted to `eval_runs`, `run_metrics`, and `question_results` tables in SQLite (with WAL mode and foreign keys enabled) or PostgreSQL:
 
 ```mermaid
 erDiagram
-    EVAL_RUNS ||--o{ QUESTION_EVALS : "contains"
+    EVAL_RUNS ||--o{ RUN_METRICS : "records"
+    EVAL_RUNS ||--o{ QUESTION_RESULTS : "contains"
     EVAL_RUNS {
-        string run_id PK
-        datetime created_at
-        string git_commit_sha
-        string git_branch
-        string eval_mode
+        string id PK
+        datetime timestamp
         string config_name
-        float precision_macro
-        float recall_macro
-        float f1_macro
-        float faithfulness_macro
-        float hallucination_rate
-        float latency_p50
-        float latency_p95
-        float latency_p99
+        string git_commit_sha
+        string cache_state
+        string stage
+        int total_queries
+        int successful_queries
+        int failed_queries
+        string evaluation_schema_version
+        string benchmark_id
+        string embedding_model
+        string judge_model
     }
-    QUESTION_EVALS {
+    RUN_METRICS {
+        int id PK
+        string run_id FK
+        string metric_name
+        float value
+        string category
+    }
+    QUESTION_RESULTS {
         int id PK
         string run_id FK
         string question_id
-        string category
         float precision
         float recall
         float f1
-        float faithfulness
-        boolean is_hallucination
+        float faithfulness_score
         float latency_ms
+        boolean hallucination_flag
+        string judge_reasoning
+        string error_message
     }
 ```
 
 ### Longitudinal Regression Gating Logic
 On every CI run:
 1. The harness restores the historical evaluation database from GitHub Actions cache (falling back to `fixtures/reference_eval_runs.db`).
-2. Computes deltas between the current run and the latest stored baseline:
-   - **Retrieval Regression:** Drop in macro $F_1$ or Precision $> 5\%$ triggers failure.
-   - **Faithfulness Regression:** Drop in macro Faithfulness $> 10\%$ triggers failure.
-   - **Latency Inflation:** Increase in $p95$ response time $> 20\%$ triggers failure.
-3. Exits with code `1` upon regression detection, halting downstream deployment pipelines.
+2. Enforces configured absolute SLA floors/ceilings from `config.yaml` (`min_precision`, `min_recall`, `min_f1`, `min_score`, `max_p95_ms`, `max_p99_ms`) and execution health bounds (`max_failure_rate`, `min_successful_queries`).
+3. Computes deltas between the current run and the latest stored baseline:
+   - **Retrieval Regression:** Absolute drop in macro $F_1$, Recall, or Precision $> 0.05$ triggers failure.
+   - **Faithfulness Regression:** Absolute drop in macro Faithfulness $> 0.10$ triggers failure.
+   - **Latency Inflation:** Relative increase in $p95$ response time $> 20\%$ ($0.20$) triggers failure.
+4. Exits with code `1` upon regression or threshold violation, halting downstream deployment pipelines.

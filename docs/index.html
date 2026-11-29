@@ -5,9 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>RAGPatrol — LLM Evaluation & Observability Harness</title>
     <meta name="description" content="Automated quality gating, faithfulness auditing, and latency profiling harness for RAG systems.">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
     <style>
         :root {
             --bg-base: #0f172a;
@@ -30,7 +27,7 @@
         }
 
         body {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
             background-color: var(--bg-base);
             color: var(--text-main);
             line-height: 1.6;
@@ -70,6 +67,7 @@
             letter-spacing: -0.02em;
             margin-bottom: 16px;
             background: linear-gradient(135deg, #ffffff 0%, #cbd5e1 100%);
+            background-clip: text;
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
         }
@@ -132,7 +130,7 @@
 
         .grid {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
             gap: 24px;
             margin-bottom: 60px;
         }
@@ -149,9 +147,13 @@
             border-color: #475569;
         }
 
-        .card-icon {
-            font-size: 28px;
-            margin-bottom: 16px;
+        .card-kicker {
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--accent-blue);
+            margin-bottom: 10px;
         }
 
         .card-title {
@@ -235,7 +237,7 @@
 <body>
     <div class="container">
         <header>
-            <div class="badge-pill">🛡️ Automated Quality Gating & Observability</div>
+            <div class="badge-pill">Automated Quality Gating &amp; Observability</div>
             <h1>RAGPatrol</h1>
             <p class="subtitle">Automated Quality Gating, Faithfulness Auditing, and Latency Profiling for RAG Systems</p>
             <p class="description">
@@ -243,60 +245,61 @@
             </p>
             <div class="cta-group">
                 <a href="https://github.com/GurutejaReddy-04/ragpatrol" class="btn btn-primary" target="_blank" rel="noopener">
-                    ⭐ View on GitHub
+                    View on GitHub
                 </a>
                 <a href="https://github.com/GurutejaReddy-04/ragpatrol/blob/main/docs/evaluation_methodology.md" class="btn btn-secondary" target="_blank" rel="noopener">
-                    📐 11-Point Methodology
+                    Evaluation Methodology
                 </a>
                 <a href="https://github.com/GurutejaReddy-04/ragpatrol#quick-start" class="btn btn-secondary" target="_blank" rel="noopener">
-                    🚀 Quick Start Guide
+                    Quick Start Guide
                 </a>
                 <a href="https://github.com/GurutejaReddy-04/ragpatrol#comparison-mode" class="btn btn-secondary" target="_blank" rel="noopener">
-                    📊 Comparison Mode
+                    Comparison Mode
                 </a>
             </div>
         </header>
 
+        <main>
         <section class="grid">
             <div class="card">
-                <div class="card-icon">🎯</div>
+                <div class="card-kicker">Tier 1</div>
                 <h2 class="card-title">Classical Retrieval Scoring</h2>
                 <p class="card-text">Computes Precision, Recall, and F1 relative to curated ground-truth annotations using strict unranked set math (|Retrieved ∩ GroundTruth|).</p>
             </div>
             <div class="card">
-                <div class="card-icon">🧠</div>
+                <div class="card-kicker">Tier 2 &amp; Tier 3</div>
                 <h2 class="card-title">Dual-Signal Faithfulness</h2>
                 <p class="card-text">Combines local embedding similarity (SentenceTransformers) with an LLM-as-a-judge (Google Gemini @ temp 0.0) to detect hallucinations without open-world conflation.</p>
             </div>
             <div class="card">
-                <div class="card-icon">⏱️</div>
+                <div class="card-kicker">Performance</div>
                 <h2 class="card-title">Latency Percentile Profiling</h2>
                 <p class="card-text">Measures p50, p95, and p99 wall-clock latencies, contrasting cold-cache vs. warm-cache states and computing exact speedup multipliers.</p>
             </div>
             <div class="card">
-                <div class="card-icon">🚦</div>
+                <div class="card-kicker">CI Gate</div>
                 <h2 class="card-title">Automated CI/CD Gating</h2>
-                <p class="card-text">Detects quality regressions (>5% drop in retrieval, >10% in faithfulness, >20% latency inflation) and halts CI workflows before regressions reach users.</p>
+                <p class="card-text">Enforces configured SLA floors and detects quality regressions (&gt; 0.05 absolute drop in precision/recall/F1, &gt; 0.10 absolute drop in faithfulness, &gt; 20% relative p95 latency increase, plus SLA floors) before regressions reach users.</p>
             </div>
             <div class="card">
-                <div class="card-icon">⚖️</div>
+                <div class="card-kicker">Experiments</div>
                 <h2 class="card-title">Side-by-Side Comparison</h2>
                 <p class="card-text">Directly compares two configurations (e.g., cross-encoder reranker enabled vs. disabled) with automated metric winner identification.</p>
             </div>
             <div class="card">
-                <div class="card-icon">🔌</div>
+                <div class="card-kicker">Contracts</div>
                 <h2 class="card-title">Multi-Schema Interface Generality</h2>
-                <p class="card-text">Validated against multiple independently shaped HTTP interfaces (CiteBase & independent stub) via normalized Pydantic DTO adapters.</p>
+                <p class="card-text">Validated against multiple independently shaped HTTP interfaces (CiteBase &amp; independent stub) via normalized Pydantic DTO adapters.</p>
             </div>
         </section>
 
         <section class="preview-section">
-            <h2 class="section-title">Harness Previews & Output Artifacts</h2>
+            <h2 class="section-title">Harness Previews &amp; Output Artifacts</h2>
             <div class="preview-grid">
                 <div class="preview-item">
                     <img src="images/terminal.png" alt="Pytest Test Suite Passing">
                     <div class="preview-caption">
-                        <strong>Pytest Suite:</strong> 86 tests categorized across unit, mocked integration, local integration, and live socket tiers.
+                        <strong>Pytest Suite:</strong> 156 tests across 77 unit, 77 mocked integration, 1 local integration, and 1 live integration tiers.
                     </div>
                 </div>
                 <div class="preview-item">
@@ -326,7 +329,7 @@
                 <div class="preview-item">
                     <img src="images/frontend-ui.png" alt="Streamlit Analytics Dashboard">
                     <div class="preview-caption">
-                        <strong>Interactive Dashboard:</strong> Streamlit-powered observability UI for historical runs and regressions.
+                        <strong>Interactive Dashboard:</strong> Streamlit-powered observability UI displaying KPI cards, historical metric/latency trend charts, and evaluation run history.
                     </div>
                 </div>
                 <div class="preview-item">
@@ -337,6 +340,7 @@
                 </div>
             </div>
         </section>
+        </main>
 
         <footer>
             <p>

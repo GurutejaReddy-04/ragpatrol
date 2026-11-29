@@ -37,8 +37,8 @@ Ground truth in RAGPatrol is defined at two levels:
 
 ## 3. Retrieval Relevance Definition
 
-### Why Set Math Over Classification Vectors
-Classical classification evaluation in tools like `scikit-learn` assumes a static universe of binary labels with fixed-length vectors. RAG systems, by contrast, retrieve variable numbers of chunks (e.g., 1 to 5 chunks) from index collections containing thousands of passages. 
+### Set Math Over Fixed-Length Vectors
+Standard classification scorers assume a static universe of binary labels with fixed-length vectors. RAG systems, by contrast, retrieve variable numbers of chunks per query from document collections spanning thousands of pages. 
 
 RAGPatrol evaluates retrieval as an **unranked set intersection** problem:
 
@@ -110,10 +110,10 @@ $$
   - `threshold_emb = 0.50` (embedding similarity floor)
   - `threshold_judge = 2.0` (judge score ceiling for failure)
 
-### Dynamic Failure Fallback
-When the LLM judge is unconfigured, rate-limited, or returns unparseable output across two retries:
+### Explicit Failure Fallback
+When the LLM judge is unconfigured, rate-limited, or returns unparseable output across two attempts (signaled explicitly via `JudgeCallResult.judge_ok = False` rather than text markers):
 1. `w_emb` dynamically shifts to `1.0` and `w_judge` shifts to `0.0`, preventing constant neutral score injection.
-2. The question is **automatically flagged as a hallucination anomaly** (`is_hallucination = True`), treating lack of verification as a reliability risk.
+2. The question is flagged as a hallucination anomaly (`is_hallucination = True`), treating lack of verification as a reliability risk.
 
 ---
 
@@ -141,7 +141,7 @@ $$
   - `faithfulness_score`: Integer rating from 1 (completely ungrounded/contradictory) to 5 (fully grounded in cited text).
   - `reasoning`: Concise diagnostic explaining the score.
   - `unsupported_claims`: Array of specific claims ungrounded in context.
-- **Parsing:** Defensive regex extracts JSON payload and strips markdown code fences; malformed payloads trigger up to 2 retry attempts.
+- **Parsing:** Non-greedy `json.JSONDecoder().raw_decode()` extracts the first JSON object after stripping markdown code fences, rejects non-finite/boolean scores, and validates `unsupported_claims` types; malformed payloads trigger up to 2 attempts.
 
 ---
 
@@ -152,7 +152,7 @@ $$
 | `testset/questions.yaml` | Production RAG Service (CiteBase) | 25 | 11 | 9 | 5 |
 | `testset/stub_questions.yaml` | Independent Mock API (`port 8001`) | 5 | 5 | 0 | 0 |
 
-The 25-query suite is designed as a **fast, surgical CI regression gate** executed on every pull request, rather than an all-day statistical census.
+The 25-query suite is designed as a fast CI regression gate executed on pull requests rather than an exhaustive statistical census.
 
 ---
 
@@ -165,7 +165,7 @@ $$
 $$
 
 - **Failed Queries:** If a network connection error occurs on a query, the error is recorded in `QuestionEvalSummary.error_message` and tracked in `failed_queries`. Failed queries are excluded from accuracy averages so as not to pollute denominators with zeros, while CI gates flag non-zero failed query counts.
-- **Latency Percentiles:** $p50$, $p95$, and $p99$ response times are calculated using linear interpolation over wall-clock milliseconds.
+- **Latency Percentiles:** $p50$, $p95$, and $p99$ response times are calculated using linear interpolation over wall-clock HTTP round-trip milliseconds (or payload `response_time_ms` when provided by stub responses).
 
 ---
 

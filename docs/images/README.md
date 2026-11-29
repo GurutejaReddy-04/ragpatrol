@@ -6,7 +6,7 @@ This directory contains visual documentation artifacts and screenshot previews d
 
 | File | Description | Max Size |
 | :--- | :--- | :--- |
-| `terminal.png` | Terminal test run showing 86/86 automated tests passing | < 1 MB |
+| `terminal.png` | Terminal test run showing automated tests passing | < 1 MB |
 | `comparison-table.png` | Side-by-side configuration experiment comparison card | < 1 MB |
 | `report-html.png` | Standalone HTML evaluation report KPI and category card | < 1 MB |
 | `stub-app-run.png` | CLI output demonstrating generality against independent stub API | < 1 MB |
@@ -33,9 +33,9 @@ If you wish to capture live application screenshots manually on your system:
 
 ### Step 1: Capture Terminal Test Output
 ```powershell
-pytest tests/ -v --tb=short
+pytest -m "not live_external_integration" -v --tb=short
 ```
-*Capture the terminal output displaying 86 passed tests with green checkmarks.*
+*Capture the terminal output displaying all 155 non-live tests passing.*
 *Save as: `docs/images/terminal.png`*
 
 ### Step 2: Capture Comparison Table
@@ -47,9 +47,9 @@ python -m harness.runner --compare reranker_on reranker_off
 
 ### Step 3: Capture HTML Report
 ```powershell
-python -m harness.runner --report html
+python -m harness.runner --adapter stub --base-url http://localhost:8001 --stage all --dry-run --report html
 ```
-*Open the generated report in `reports/` in a browser. Capture the full page or KPI card view.*
+*`--report html` exports the standalone HTML report during an evaluation pass. Open the generated report in `reports/` in a browser and capture the summary/KPI view.*
 *Save as: `docs/images/report-html.png`*
 
 ### Step 4: Capture Stub App Run
@@ -58,15 +58,15 @@ python -m harness.runner --report html
 python -m stub_app.fake_rag_api
 
 # In terminal 2 (replace with your actual API URL if testing against a remote service):
-python -m harness.runner --adapter stub --base-url http://localhost:8001 --stage all
+python -m harness.runner --adapter stub --base-url http://localhost:8001 --stage all --dry-run
 ```
-*Capture the evaluation summary output showing 100% precision, 100% recall, 0% hallucinations, and 15ms latency.*
+*Capture the evaluation summary output showing 100% precision, 100% recall, 0% hallucinations, and ~15ms latency.*
 *Save as: `docs/images/stub-app-run.png`*
 
 ---
 
 ### Screenshot Quality Standards
 1. **Resolution & DPI:** 950px+ width, high-DPI scaling.
-2. **Theme:** Dark mode preferred (slate-900 / dark terminal background).
+2. **Theme:** Dark mode for CLI/UI previews (slate-900); light theme (`#f8fafc`) for standalone HTML report output.
 3. **Format:** Lossless PNG, optimized under 1 MB.
-4. **Privacy:** Zero local file paths (`C:\Users\...`), personal tokens, or API credentials visible.
+4. **Privacy:** Zero local user directory paths, personal tokens, or API credentials visible.
